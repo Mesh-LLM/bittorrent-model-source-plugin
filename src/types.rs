@@ -155,6 +155,8 @@ pub struct TorrentDownloadOptions {
     pub cancel_token: Option<CancellationToken>,
     /// Optional overall wall-clock deadline enforced across all download phases.
     pub total_timeout: Option<Duration>,
+    /// Allow loopback tracker URLs (default `false`; for local testing only).
+    pub allow_loopback_peers: bool,
 }
 
 impl std::fmt::Debug for TorrentDownloadOptions {
@@ -188,6 +190,7 @@ impl TorrentDownloadOptions {
             on_progress: None,
             cancel_token: None,
             total_timeout: None,
+            allow_loopback_peers: false,
         }
     }
 }

@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::index::http::{build_index_http_client, read_bounded_response};
 use crate::reference::{
-    build_magnet_uri, normalize_torrent_path, parse_magnet_uri, redact_torrent_label,
-    safe_relative_path, strip_web_seeds_from_magnet,
+    build_magnet_uri, is_safe_tracker_url, normalize_torrent_path, parse_magnet_uri,
+    redact_torrent_label, safe_relative_path,
 };
 use crate::types::{
     DEFAULT_STALL_TIMEOUT_SECS, DownloadedTorrentFile, MAX_TORRENT_FILES,
@@ -196,7 +196,7 @@ fn check_cancelled_or_expired(
     Ok(())
 }
 
-async fn run_cancellable<T, F>(
+pub(crate) async fn run_cancellable<T, F>(
     fut: F,
     cancel_token: Option<&CancellationToken>,
     deadline: Option<Instant>,
@@ -271,7 +271,11 @@ fn prepare_from_torrent_bytes(
     seen_peers: Vec<SocketAddr>,
     options: &TorrentDownloadOptions,
 ) -> Result<PreparedDownload> {
-    let (actual_v1, discovered_files) = parse_validated_torrent_info(&torrent_bytes)?;
+    let (actual_v1, discovered_files) = parse_validated_torrent_info_checked(
+        &torrent_bytes,
+        !options.disable_trackers,
+        options.allow_loopback_peers,
+    )?;
     if let Some(expected_v1) = candidate.infohash_v1.as_deref() {
         anyhow::ensure!(
             actual_v1.eq_ignore_ascii_case(expected_v1),
@@ -328,10 +332,22 @@ async fn resolve_magnet_metadata(
             parsed_magnet.infohash_v1
         );
     }
-    let magnet = strip_web_seeds_from_magnet(&raw_magnet);
+    let safe_trackers: Vec<String> = parsed_magnet
+        .trackers
+        .iter()
+        .chain(candidate.trackers.iter())
+        .filter(|tr| is_safe_tracker_url(tr, options.allow_loopback_peers))
+        .cloned()
+        .collect();
+    let magnet = build_magnet_uri(
+        Some(&parsed_magnet.infohash_v1),
+        parsed_magnet.infohash_v2.as_deref(),
+        &safe_trackers,
+    )
+    .context("rebuild sanitized magnet URI")?;
     let label = redact_torrent_label(&magnet);
     let initial_peers = merged_initial_peers(candidate, options, &[]);
-    let trackers = (!candidate.trackers.is_empty()).then(|| candidate.trackers.clone());
+    let trackers = (!safe_trackers.is_empty()).then_some(safe_trackers);
     let list_opts = AddTorrentOptions {
         list_only: true,
         disable_trackers: options.disable_trackers,
@@ -377,7 +393,13 @@ fn build_download_add_options(
     staging_dir: &Path,
 ) -> AddTorrentOptions {
     let initial_peers = merged_initial_peers(candidate, options, &prepared.seen_peers);
-    let trackers = (!candidate.trackers.is_empty()).then(|| candidate.trackers.clone());
+    let safe_trackers: Vec<String> = candidate
+        .trackers
+        .iter()
+        .filter(|tr| is_safe_tracker_url(tr, options.allow_loopback_peers))
+        .cloned()
+        .collect();
+    let trackers = (!safe_trackers.is_empty()).then_some(safe_trackers);
     AddTorrentOptions {
         overwrite: true,
         output_folder: Some(staging_dir.to_string_lossy().into_owned()),
@@ -450,15 +472,25 @@ async fn fetch_torrent_bytes_http(url: &str) -> Result<Vec<u8>> {
     read_bounded_response(response, MAX_TORRENT_METAINFO_BYTES, &label).await
 }
 
-pub(crate) fn parse_validated_file_entries(torrent_bytes: &[u8]) -> Result<Vec<TorrentFileEntry>> {
-    let (_, entries) = parse_validated_torrent_info(torrent_bytes)?;
+pub(crate) fn parse_validated_file_entries(
+    torrent_bytes: &[u8],
+    check_trackers: bool,
+    allow_loopback_peers: bool,
+) -> Result<Vec<TorrentFileEntry>> {
+    let (_, entries) =
+        parse_validated_torrent_info_checked(torrent_bytes, check_trackers, allow_loopback_peers)?;
     Ok(entries)
 }
 
-pub(crate) fn parse_validated_torrent_info(
+pub(crate) fn parse_validated_torrent_info_checked(
     torrent_bytes: &[u8],
+    check_trackers: bool,
+    allow_loopback_peers: bool,
 ) -> Result<(String, Vec<TorrentFileEntry>)> {
     let parsed = librqbit::torrent_from_bytes(torrent_bytes).context("parse torrent metainfo")?;
+    if check_trackers {
+        validate_embedded_torrent_trackers(&parsed, allow_loopback_peers)?;
+    }
     let infohash_v1 = hex::encode(parsed.info_hash.0);
     let validated = parsed
         .info
@@ -481,6 +513,31 @@ pub(crate) fn parse_validated_torrent_info(
         });
     }
     Ok((infohash_v1, entries))
+}
+
+fn validate_embedded_torrent_trackers(
+    parsed: &librqbit::TorrentMetaV1<librqbit::ByteBuf<'_>>,
+    allow_loopback_peers: bool,
+) -> Result<()> {
+    if let Some(announce) = parsed.announce.as_ref() {
+        let raw = std::str::from_utf8(announce.as_ref())
+            .context("torrent announce URL is not valid UTF-8")?;
+        anyhow::ensure!(
+            is_safe_tracker_url(raw, allow_loopback_peers),
+            "torrent metainfo contains unsafe announce URL"
+        );
+    }
+    for tier in &parsed.announce_list {
+        for tracker in tier {
+            let raw = std::str::from_utf8(tracker.as_ref())
+                .context("torrent announce-list URL is not valid UTF-8")?;
+            anyhow::ensure!(
+                is_safe_tracker_url(raw, allow_loopback_peers),
+                "torrent metainfo contains unsafe announce-list URL"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn match_selected_file_indices_with_paths(

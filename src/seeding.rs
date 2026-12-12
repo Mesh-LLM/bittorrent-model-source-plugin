@@ -2,8 +2,9 @@
 //!
 //! Disabled by default. When enabled by the operator, this module maintains a
 //! single shared `librqbit` seeding session bound to `config.listen_addr` and
-//! serves verified cached model files from a private hardlinked/linked seeding
-//! view — never writing into the host's canonical Hugging Face `blobs/` cache.
+//! serves verified cached model files from a private hardlinked (or copied)
+//! seeding view — never writing into the host's canonical Hugging Face `blobs/`
+//! directory.
 //!
 //! Note: any peer that knows a seeded torrent's infohash and can reach the
 //! bound TCP port can download its pieces. Operators on public networks should
@@ -14,9 +15,10 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use librqbit::api::TorrentIdOrHash;
 use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session,
     SessionOptions,
@@ -30,6 +32,8 @@ use crate::types::TorrentFileEntry;
 
 /// Bounded number of concurrently seeded torrents in one plugin process.
 const MAX_SEEDING_TORRENTS: usize = 32;
+/// Maximum time allowed for initial local piece verification before seeding.
+const SEED_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Input file description for seeding verified local files.
 #[derive(Clone, Debug)]
@@ -42,6 +46,7 @@ pub struct SeedFileInput {
 /// Metadata for an actively seeded torrent.
 #[derive(Clone, Debug)]
 pub struct SeededTorrentInfo {
+    pub torrent_id: usize,
     pub infohash_v1: String,
     pub repo: Option<String>,
     pub revision: Option<String>,
@@ -53,6 +58,7 @@ pub struct SeededTorrentInfo {
 
 /// Manages opt-in mesh-local BitTorrent seeding.
 pub struct MeshSeeder {
+    max_torrents: usize,
     state: Mutex<MeshSeederInner>,
 }
 
@@ -62,11 +68,13 @@ struct MeshSeederInner {
     seed_root: Option<PathBuf>,
     listen_addr: Option<SocketAddr>,
     seeded: BTreeMap<String, SeededTorrentInfo>,
+    evicted_infohashes: Vec<String>,
 }
 
 impl Default for MeshSeeder {
     fn default() -> Self {
         Self {
+            max_torrents: MAX_SEEDING_TORRENTS,
             state: Mutex::new(MeshSeederInner::default()),
         }
     }
@@ -77,12 +85,26 @@ impl MeshSeeder {
         Arc::new(Self::default())
     }
 
+    /// Construct a seeder with an explicit LRU capacity (used in tests).
+    pub fn with_max_torrents(max_torrents: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_torrents: max_torrents.max(1),
+            state: Mutex::new(MeshSeederInner::default()),
+        })
+    }
+
     pub async fn seeding_count(&self) -> usize {
         self.state.lock().await.seeded.len()
     }
 
     pub async fn listen_addr(&self) -> Option<SocketAddr> {
         self.state.lock().await.listen_addr
+    }
+
+    /// Drain infohashes of recently LRU-evicted seeded torrents so callers can
+    /// prune corresponding local gossip hints.
+    pub async fn take_evicted_infohashes(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().await.evicted_infohashes)
     }
 
     /// Seed one verified cached file when `config.mesh_seeding == MeshSeedingMode::Mesh`.
@@ -132,9 +154,9 @@ impl MeshSeeder {
         };
 
         // 2. Build a private per-torrent view directory with exact relative
-        //    paths linked to the canonical cached files — works cleanly for HF
-        //    cache symlinks (`snapshots/<rev>/<file> -> ../../blobs/<sha>`)
-        //    without ever touching or writing into `blobs/`.
+        //    paths hardlinked (or copied) from canonical cached files — works
+        //    cleanly for HF cache symlinks (`snapshots/<rev>/<file> -> ../../blobs/<sha>`)
+        //    without ever writing into `blobs/`.
         let view_dir = seed_root.join(format!("view-{}", uuid::Uuid::new_v4()));
         let mut view_guard = ViewDirGuard::new(view_dir.clone());
         let (torrent_root, output_folder, torrent_name, file_entries, total_bytes) =
@@ -163,7 +185,7 @@ impl MeshSeeder {
             .to_vec();
 
         // 4. Register in session if not already seeding this exact infohash,
-        //    and confirm 100% piece verification before advertising!
+        //    and confirm 100% piece verification (bounded timeout) before advertising!
         let already_seeded = {
             let mut guard = self.state.lock().await;
             if let Some(existing) = guard.seeded.get_mut(&infohash_v1) {
@@ -174,6 +196,7 @@ impl MeshSeeder {
             }
         };
 
+        let mut added_torrent_id = None;
         if !already_seeded {
             let response = session
                 .add_torrent(
@@ -190,18 +213,25 @@ impl MeshSeeder {
             let handle = response
                 .into_handle()
                 .context("seeder returned no handle")?;
-            handle
-                .wait_until_completed()
-                .await
-                .context("verify seeded torrent pieces reached 100%")?;
+            let torrent_id = handle.id();
+            if let Err(err) =
+                tokio::time::timeout(SEED_VERIFY_TIMEOUT, handle.wait_until_completed())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out verifying seeded torrent pieces"))
+                    .and_then(|res| res.context("verify seeded torrent pieces reached 100%"))
+            {
+                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), false).await;
+                return Err(err);
+            }
+            added_torrent_id = Some(torrent_id);
         }
 
         let advertised_addr = select_advertised_peer_addr(config, bound_addr);
-        if !already_seeded {
+        let mut to_evict = Vec::new();
+        if let Some(torrent_id) = added_torrent_id {
             view_guard.disarm();
             let mut guard = self.state.lock().await;
-            // Evict least-recently-used seeded view if at capacity.
-            while guard.seeded.len() >= MAX_SEEDING_TORRENTS {
+            while guard.seeded.len() >= self.max_torrents {
                 if let Some(evict_key) = guard
                     .seeded
                     .iter()
@@ -209,7 +239,8 @@ impl MeshSeeder {
                     .map(|(k, _)| k.clone())
                 {
                     if let Some(removed) = guard.seeded.remove(&evict_key) {
-                        let _ = std::fs::remove_dir_all(&removed.view_dir);
+                        guard.evicted_infohashes.push(removed.infohash_v1.clone());
+                        to_evict.push(removed);
                     }
                 } else {
                     break;
@@ -218,6 +249,7 @@ impl MeshSeeder {
             guard.seeded.insert(
                 infohash_v1.clone(),
                 SeededTorrentInfo {
+                    torrent_id,
                     infohash_v1: infohash_v1.clone(),
                     repo: repo.map(str::to_string),
                     revision: revision.map(str::to_string),
@@ -227,6 +259,15 @@ impl MeshSeeder {
                     last_used: Instant::now(),
                 },
             );
+        }
+
+        // Remove evicted torrents from the live librqbit session BEFORE removing
+        // their view directories so open descriptors and seeding stop cleanly (M4).
+        for evicted in to_evict {
+            let _ = session
+                .delete(TorrentIdOrHash::Id(evicted.torrent_id), false)
+                .await;
+            let _ = std::fs::remove_dir_all(&evicted.view_dir);
         }
 
         Ok(Some(GossipTorrentHint {
@@ -363,9 +404,10 @@ fn prepare_seeding_view(
 
     let root_name = repo
         .and_then(|r| r.rsplit('/').next())
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(':'))
-        .unwrap_or("model")
-        .to_string();
+        .and_then(|seg| safe_relative_path(seg).ok())
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .unwrap_or_else(|| "model".to_string());
     let content_dir = view_dir.join(&root_name);
     std::fs::create_dir_all(&content_dir)?;
 
@@ -407,10 +449,8 @@ fn link_or_copy_read_source(src: &Path, dst: &Path) -> Result<()> {
     if std::fs::hard_link(src, dst).is_ok() {
         return Ok(());
     }
-    #[cfg(unix)]
-    if std::os::unix::fs::symlink(src, dst).is_ok() {
-        return Ok(());
-    }
+    // Cross-filesystem fallback: copy rather than symlink so librqbit never
+    // follows a symlink into the canonical HF `blobs/` directory.
     std::fs::copy(src, dst)
         .with_context(|| format!("copy {} to {}", src.display(), dst.display()))?;
     Ok(())
@@ -428,8 +468,13 @@ async fn ensure_seeding_session(
         return Ok((session.clone(), root.clone(), addr));
     }
 
-    let seed_root =
-        private_plugin_cache_dir("seeding").join(format!("session-{}", uuid::Uuid::new_v4()));
+    let seeding_base = private_plugin_cache_dir("seeding");
+    sweep_dead_pid_dirs(&seeding_base, "session-");
+    let seed_root = seeding_base.join(format!(
+        "session-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir_all(&seed_root)?;
     #[cfg(unix)]
     {
@@ -472,6 +517,47 @@ async fn ensure_seeding_session(
     Ok((session, seed_root, bound))
 }
 
+/// Remove stale `<prefix><pid>-<uuid>` directories belonging to dead processes
+/// without disturbing live concurrent plugin instances or parallel test runners.
+pub(crate) fn sweep_dead_pid_dirs(root: &Path, prefix: &str) {
+    let my_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid || is_pid_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        // On platforms without `/proc`, avoid racing live sibling processes.
+        true
+    }
+}
+
 /// Private per-user cache directory for plugin runtime state (0700 on Unix).
 pub(crate) fn private_plugin_cache_dir(subdir: &str) -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
@@ -482,7 +568,9 @@ pub(crate) fn private_plugin_cache_dir(subdir: &str) -> PathBuf {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".cache"))
         })
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("mesh-llm-bt-{}", std::process::id()))
+        });
     let dir = base.join("mesh-llm-bittorrent").join(subdir);
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]

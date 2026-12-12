@@ -15,11 +15,11 @@ dependencies completely outside MeshLLM core.
   - Direct URI support (`bt://<infohash>/<path>` and `magnet:?...`) with
     `resolve`, quant selectors (`--file Q4_K_M`), and automatic primary GGUF
     + split-shard selection on bare magnets
-  - Pluggable `TorrentIndex` chain (queried concurrently):
-    - `gossip` — mesh-native peer-advertised swarm hints
+  - Pluggable `TorrentIndex` chain (queried concurrently; ordered by priority):
     - `json_index` — open static-hostable JSON schema for any competitor or
       self-hosted mirror (`GET {base_url}/v1/repos/{owner}/{repo}.json`)
     - `pirateface` — optional opt-in adapter for `pirateface.co`
+    - `gossip` — mesh-native peer-advertised swarm hints
   - Direct `.torrent` HTTP fetch (same-origin checked, redirects disabled,
     32 MiB cap) to avoid slow BEP-9 magnet metadata stalls, configurable stall
     and total timeouts, automatic BEP-19 web-seed stripping, and cooperative
@@ -36,7 +36,8 @@ dependencies completely outside MeshLLM core.
 - **Phase 3 — Piece-Selective Byte-Range Reads (`read_range`)**
   - Serves sparse `[offset, offset + length)` reads via `librqbit`'s
     `ManagedTorrent::stream` (`AsyncSeek` + `AsyncRead`) on torrents added
-    with `only_files: Some(vec![])` (zero background whole-file downloads),
+    with `only_files: Some(vec![])` (parking the single active stream at EOF
+    after each read — at most 1 trailing piece on non-piece-aligned files),
     backed by a bounded 2-slot LRU session pool (10-minute idle TTL, 8 MiB
     per-read cap) and `(repo, revision)` candidate cache
 - **Observability & Control**
@@ -86,7 +87,8 @@ trust_mesh_gossip = false
 mesh_seeding = "disabled"
 listen_addr = "0.0.0.0"
 listen_port = 0
-# announce_addr = "10.0.0.12:6881"
+# announce_addr = "10.0.0.12:6881"   # requires non-zero listen_port
+allow_loopback_peers = false
 
 # Pluggable indexes (HTTPS required for non-loopback URLs)
 pirateface_enabled = false
@@ -108,8 +110,9 @@ json_index_urls = []
   list for the requested commit SHA.
 - **No default third-party index:** `pirateface_enabled` defaults to `false`.
   All non-loopback index URLs must use `https://`, redirects are disabled, and
-  unsafe peer/tracker addresses (loopback, link-local/IMDS `169.254.169.254`,
-  multicast, unspecified) are rejected.
+  unsafe peer and literal-IP tracker addresses (loopback, link-local/IMDS
+  `169.254.169.254`, multicast, unspecified) are rejected across JSON indexes,
+  magnets, `.torrent` announce lists, and gossip hints.
 - **Mesh seeding exposure:** When `mesh_seeding = "mesh"` is enabled, the
   seeder listens on `listen_addr:listen_port` and serves pieces to any peer
   that knows a seeded torrent's infohash. Set `announce_addr` explicitly for

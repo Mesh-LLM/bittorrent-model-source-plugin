@@ -195,8 +195,12 @@ impl GenericJsonTorrentIndex {
             .revision
             .as_deref()
             .and_then(|rev| validate_commit_sha(rev).ok());
-        let (validated_magnet, _magnet_trackers) =
-            validate_index_magnet(entry.magnet.as_deref(), &mut infohash_v1, &mut infohash_v2);
+        let (validated_magnet, magnet_trackers) = validate_index_magnet(
+            entry.magnet.as_deref(),
+            &mut infohash_v1,
+            &mut infohash_v2,
+            self.allow_loopback_peers,
+        );
         let torrent_url = entry
             .torrent_url
             .as_deref()
@@ -224,12 +228,20 @@ impl GenericJsonTorrentIndex {
                 merkle_root,
             });
         }
-        let trackers: Vec<String> = entry
+        let mut trackers: Vec<String> = entry
             .trackers
             .into_iter()
             .filter(|tr| is_safe_tracker_url(tr, self.allow_loopback_peers))
             .take(8)
             .collect();
+        for tr in magnet_trackers {
+            if trackers.len() >= 8 {
+                break;
+            }
+            if !trackers.contains(&tr) {
+                trackers.push(tr);
+            }
+        }
         let direct_peers: Vec<std::net::SocketAddr> = entry
             .direct_peers
             .iter()

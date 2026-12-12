@@ -21,15 +21,21 @@ const MAX_CONCURRENT_QUANT_FETCHES: usize = 4;
 pub struct PirateFaceIndex {
     name: String,
     base_url: String,
+    allow_loopback_peers: bool,
     client: reqwest::Client,
 }
 
 impl PirateFaceIndex {
-    pub fn new(name: impl Into<String>, base_url: impl Into<String>) -> Result<Self> {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        allow_loopback_peers: bool,
+    ) -> Result<Self> {
         let client = build_index_http_client(15)?;
         Ok(Self {
             name: name.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            allow_loopback_peers,
             client,
         })
     }
@@ -107,8 +113,12 @@ impl PirateFaceIndex {
             .revision
             .as_deref()
             .and_then(|rev| validate_commit_sha(rev).ok());
-        let (validated_magnet, trackers) =
-            validate_index_magnet(entry.magnet.as_deref(), &mut infohash_v1, &mut infohash_v2);
+        let (validated_magnet, trackers) = validate_index_magnet(
+            entry.magnet.as_deref(),
+            &mut infohash_v1,
+            &mut infohash_v2,
+            self.allow_loopback_peers,
+        );
         let torrent_url = entry
             .torrent
             .as_deref()

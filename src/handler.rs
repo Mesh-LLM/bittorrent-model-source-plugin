@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{BitTorrentPluginConfig, MeshSeedingMode, plugin_config_schema};
-use crate::engine::download_torrent_files;
+use crate::engine::{download_torrent_files, run_cancellable};
 use crate::gossip::{
     GossipSnapshot, GossipStore, GossipTorrentHint, GossipTorrentIndex, TORRENT_HINTS_CHANNEL,
     TorrentHintMessage, now_unix_ms,
@@ -598,7 +598,18 @@ async fn execute_fetch(
     dest_dir: &Path,
     cancel_token: CancellationToken,
 ) -> Result<ModelSourceFetchResult> {
-    let mut prepared = resolve_fetch_target(state, fetch).await?;
+    let deadline = fetch
+        .timeout_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut prepared = run_cancellable(
+        resolve_fetch_target(state, fetch),
+        Some(&cancel_token),
+        deadline,
+        None,
+        "resolving BitTorrent indexes",
+    )
+    .await?;
 
     // Always strip BEP-19 web-seeds so magnets never silently issue HTTP requests.
     if let Some(magnet) = prepared.candidate.magnet.as_deref() {
@@ -624,9 +635,10 @@ async fn execute_fetch(
     options.enable_lsd = cfg.enable_lsd;
     options.max_upload_bytes_per_sec = cfg.max_upload_bytes_per_sec;
     options.stall_timeout = cfg.stall_timeout();
-    options.total_timeout = fetch.timeout_ms.map(Duration::from_millis);
+    options.total_timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
     options.initial_peers = prepared.candidate.direct_peers.clone();
     options.cancel_token = Some(cancel_token);
+    options.allow_loopback_peers = cfg.allow_loopback_peers;
     if fetch.direct_uri.is_some() {
         let selector = prepared.direct_selector.clone();
         options.file_selector = Some(Arc::new(move |files| match selector.as_deref() {
@@ -642,7 +654,7 @@ async fn execute_fetch(
 
     let authoritative_manifest = is_manifest_authoritative(&prepared.candidate);
     let mut out_files = Vec::with_capacity(download.files.len());
-    let mut hint_files = Vec::with_capacity(download.files.len());
+    let mut staged_paths_for_hash = Vec::with_capacity(download.files.len());
     for file in &download.files {
         let rel = normalize_torrent_path(&file.relative_path.to_string_lossy());
         let staged_rel = file
@@ -668,12 +680,7 @@ async fn execute_fetch(
                     .then(|| file.expected_sha256.clone())
                     .flatten()
             });
-        hint_files.push(TorrentFileEntry {
-            path: rel.clone(),
-            size_bytes: Some(file.size_bytes),
-            sha256: sha256.clone(),
-            merkle_root: None,
-        });
+        staged_paths_for_hash.push((rel.clone(), file.staged_path.clone(), file.size_bytes));
         out_files.push(ModelSourceFetchedFile {
             relative_path: rel,
             staged_path: staged_rel,
@@ -682,24 +689,29 @@ async fn execute_fetch(
         });
     }
 
-    // Remember this torrent keyed by `(target, sorted_paths)` with a bounded TTL
-    // so `notify_cached` only re-announces when paths & digests actually match (M2).
-    let hint = GossipTorrentHint {
-        repo: prepared.repo_name,
-        revision: prepared.authoritative_revision.clone(),
-        infohash_v1: download.infohash_v1.clone(),
-        infohash_v2: download.infohash_v2.clone(),
-        files: hint_files,
-        trackers: prepared.candidate.trackers.clone(),
-        bt_peer_addr: None,
-        announced_at_unix_ms: now_unix_ms(),
-    };
-    let key = recent_hint_key(
-        fetch.repo.as_deref(),
-        fetch.direct_uri.as_deref(),
-        out_files.iter().map(|f| f.relative_path.as_str()),
-    );
-    record_recent_hint(state, key, hint).await;
+    // M2 + M3: only remember repo-addressed fetches for `notify_cached`
+    // re-announcement (never direct-URI magnets or private tracker passkeys),
+    // and hash the actual staged bytes on a blocking thread so a swarm whose
+    // content later failed host verification can NEVER match a subsequent HF hit.
+    if let Some(repo_name) = prepared.repo_name {
+        let hint_files = compute_staged_hint_files(staged_paths_for_hash).await?;
+        let hint = GossipTorrentHint {
+            repo: Some(repo_name),
+            revision: prepared.authoritative_revision.clone(),
+            infohash_v1: download.infohash_v1.clone(),
+            infohash_v2: download.infohash_v2.clone(),
+            files: hint_files,
+            trackers: Vec::new(),
+            bt_peer_addr: None,
+            announced_at_unix_ms: now_unix_ms(),
+        };
+        let key = recent_hint_key(
+            fetch.repo.as_deref(),
+            None,
+            out_files.iter().map(|f| f.relative_path.as_str()),
+        );
+        record_recent_hint(state, key, hint).await;
+    }
 
     let primary_relative_path = out_files.first().map(|f| f.relative_path.clone());
     Ok(ModelSourceFetchResult {
@@ -710,6 +722,41 @@ async fn execute_fetch(
         total_bytes: download.total_bytes,
         elapsed_ms: download.elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
     })
+}
+
+async fn compute_staged_hint_files(
+    staged: Vec<(String, PathBuf, u64)>,
+) -> Result<Vec<TorrentFileEntry>> {
+    tokio::task::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let mut out = Vec::with_capacity(staged.len());
+        let mut buf = vec![0u8; 256 * 1024];
+        for (path, staged_path, size_bytes) in staged {
+            let mut file = std::fs::File::open(&staged_path).with_context(|| {
+                format!("open staged file {} for SHA-256", staged_path.display())
+            })?;
+            let mut hasher = Sha256::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual_sha256 = hex::encode(hasher.finalize());
+            out.push(TorrentFileEntry {
+                path,
+                size_bytes: Some(size_bytes),
+                sha256: Some(actual_sha256),
+                merkle_root: None,
+            });
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .await
+    .context("join staged-file SHA-256 task")?
 }
 
 async fn record_recent_hint(state: &PluginState, key: RecentHintKey, hint: GossipTorrentHint) {
@@ -782,6 +829,7 @@ async fn handle_read_range(
     options.enable_lsd = cfg.enable_lsd;
     options.stall_timeout = cfg.stall_timeout();
     options.initial_peers = candidate.direct_peers.clone();
+    options.allow_loopback_peers = cfg.allow_loopback_peers;
 
     let (bytes, total_size) = state
         .range_pool
@@ -822,6 +870,9 @@ async fn handle_notify_cached(
             .await
         {
             Ok(Some(hint)) => {
+                for evicted_ih in state.seeder.take_evicted_infohashes().await {
+                    state.gossip.remove_local_hint(&evicted_ih);
+                }
                 if let Ok(saved) = state
                     .gossip
                     .record_local_hint(hint, cfg.allow_loopback_peers)
@@ -887,22 +938,28 @@ fn hint_matches_notified_files(
     notified_revision: Option<&str>,
     notified_files: &[ModelSourceCachedFile],
 ) -> bool {
-    if let (Some(hint_rev), Some(notified_rev)) = (
-        hint.revision.as_deref(),
-        notified_revision.and_then(|r| validate_commit_sha(r).ok()),
-    ) && !hint_rev.eq_ignore_ascii_case(&notified_rev)
-    {
-        return false;
+    if let Some(hint_rev) = hint.revision.as_deref() {
+        let Some(notified_rev) = notified_revision.and_then(|r| validate_commit_sha(r).ok()) else {
+            return false;
+        };
+        if !hint_rev.eq_ignore_ascii_case(&notified_rev) {
+            return false;
+        }
     }
     for notified in notified_files {
         let norm = normalize_torrent_path(&notified.relative_path);
         let Some(recorded) = hint.files.iter().find(|f| f.path == norm) else {
             return false;
         };
-        if let (Some(want_sha), Some(got_sha)) =
+        // Require BOTH sides to provide a SHA-256 and agree on the actual
+        // hashed staged bytes (M3), so a failed/rejected swarm cannot match a
+        // subsequent Hugging Face fetch for the same repo.
+        let (Some(want_sha), Some(got_sha)) =
             (notified.sha256.as_deref(), recorded.sha256.as_deref())
-            && !want_sha.eq_ignore_ascii_case(got_sha)
-        {
+        else {
+            return false;
+        };
+        if !want_sha.eq_ignore_ascii_case(got_sha) {
             return false;
         }
     }

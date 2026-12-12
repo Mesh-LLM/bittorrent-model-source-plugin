@@ -906,6 +906,15 @@ async fn security_config_guards_and_cancel_in_flight() {
         BitTorrentPluginConfig::from_json(&serde_json::json!({ "not_a_real_setting": 1 })).is_err()
     );
 
+    // L2: `announce_addr` with `listen_port = 0` MUST be rejected!
+    assert!(
+        BitTorrentPluginConfig::from_json(&serde_json::json!({
+            "announce_addr": "10.0.0.5:6881",
+            "listen_port": 0
+        }))
+        .is_err()
+    );
+
     // M8: non-loopback plain http:// index URLs MUST be rejected!
     assert!(
         BitTorrentPluginConfig::from_json(&serde_json::json!({
@@ -1074,4 +1083,110 @@ async fn bare_magnet_selects_all_split_gguf_shards() {
 
     host.shutdown().await;
     seeder.session.stop().await;
+}
+
+#[tokio::test]
+async fn range_read_across_ten_files_never_deadlocks_and_seeder_lru_evicts() {
+    // N1: Reading ranges across >8 distinct files in one torrent must never
+    // exhaust librqbit's 8-permit BlockingSpawner semaphore or deadlock!
+    let tmp = tempfile::tempdir().unwrap();
+    let seed_dir = tmp.path().join("ten-shards");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    let mut payloads = Vec::new();
+    for i in 0..10usize {
+        let name = format!("shard-{i:02}.gguf");
+        let bytes: Vec<u8> = (0..(32 * 1024))
+            .map(|b| ((b + i * 17) % 251) as u8)
+            .collect();
+        std::fs::write(seed_dir.join(&name), &bytes).unwrap();
+        payloads.push((name, bytes));
+    }
+
+    let seeder = start_loopback_seeder(&seed_dir, "ten-shards").await;
+    let pool = mesh_llm_bittorrent::range_reader::TorrentRangeReaderPool::new();
+    let cand = mesh_llm_bittorrent::types::TorrentCandidate {
+        source_index: "test".into(),
+        infohash_v1: Some(seeder.infohash_v1.clone()),
+        infohash_v2: None,
+        magnet: None,
+        torrent_url: None,
+        torrent_bytes: Some(seeder.torrent_bytes.clone()),
+        revision: Some(TEST_COMMIT.into()),
+        files: Vec::new(),
+        trackers: Vec::new(),
+        direct_peers: vec![seeder.addr],
+        seeders: Some(1),
+        attested_branches: Vec::new(),
+        trusted_manifest: true,
+    };
+    let mut range_opts =
+        mesh_llm_bittorrent::types::TorrentDownloadOptions::new(tmp.path().join("unused"));
+    range_opts.enable_dht = false;
+    range_opts.disable_trackers = true;
+    range_opts.stall_timeout = Duration::from_secs(10);
+
+    for (name, bytes) in &payloads {
+        let (got, total) = pool
+            .read_range(&cand, name, 1024, 512, &range_opts)
+            .await
+            .expect("range read across 10 files must succeed");
+        assert_eq!(total, bytes.len() as u64);
+        assert_eq!(got, bytes[1024..1536]);
+    }
+    // Re-reading file 0 after switching through all 10 files still succeeds.
+    let (again, _) = pool
+        .read_range(&cand, &payloads[0].0, 20_000, 256, &range_opts)
+        .await
+        .expect("re-read shard 0");
+    assert_eq!(again, payloads[0].1[20_000..20_256]);
+    assert_eq!(pool.open_count().await, 1);
+
+    pool.shutdown().await;
+    seeder.session.stop().await;
+
+    // M4: Seeder LRU eviction removes old torrent from session & records evicted infohash.
+    let lru_seeder = mesh_llm_bittorrent::seeding::MeshSeeder::with_max_torrents(1);
+    let seed_cfg = BitTorrentPluginConfig {
+        enable_dht: false,
+        disable_trackers: true,
+        pirateface_enabled: false,
+        mesh_seeding: MeshSeedingMode::Mesh,
+        listen_addr: "127.0.0.1".into(),
+        listen_port: 0,
+        allow_loopback_peers: true,
+        ..Default::default()
+    };
+    let f1 = tmp.path().join("evict-a.gguf");
+    let f2 = tmp.path().join("evict-b.gguf");
+    std::fs::write(&f1, vec![1u8; 32 * 1024]).unwrap();
+    std::fs::write(&f2, vec![2u8; 32 * 1024]).unwrap();
+    let h1 = lru_seeder
+        .seed_cached_file(
+            &seed_cfg,
+            Some("org/a"),
+            Some(TEST_COMMIT),
+            "evict-a.gguf",
+            &f1,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let h2 = lru_seeder
+        .seed_cached_file(
+            &seed_cfg,
+            Some("org/b"),
+            Some(TEST_COMMIT),
+            "evict-b.gguf",
+            &f2,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(h1.infohash_v1, h2.infohash_v1);
+    assert_eq!(lru_seeder.seeding_count().await, 1);
+    let evicted = lru_seeder.take_evicted_infohashes().await;
+    assert_eq!(evicted, vec![h1.infohash_v1]);
+    lru_seeder.shutdown().await;
 }

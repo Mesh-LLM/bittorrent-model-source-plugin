@@ -385,6 +385,13 @@ pub fn is_safe_tracker_url(raw: &str, allow_loopback: bool) -> bool {
             is_safe_peer_addr(std::net::SocketAddr::new(v6.into(), 80), allow_loopback)
         }
         Some(url::Host::Domain(domain)) => {
+            // Non-special URL schemes like `udp://127.0.0.1:6969` parse their host
+            // as an opaque `Host::Domain` in the `url` crate — parse literal IPv4/IPv6
+            // addresses explicitly so loopback and link-local/IMDS IPs are still blocked.
+            let stripped = domain.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+                return is_safe_peer_addr(std::net::SocketAddr::new(ip, 80), allow_loopback);
+            }
             let lower = domain.to_ascii_lowercase();
             if !allow_loopback
                 && (lower == "localhost"
@@ -418,6 +425,33 @@ mod tests {
         let v2 = "9c3e5a0d45a494472e75c5170168445a368c7089c60a52067329f4528276ec47";
         let err = TorrentRef::parse(&format!("bt://{v2}")).unwrap_err();
         assert!(format!("{err:#}").contains("v2-only"));
+    }
+
+    #[test]
+    fn tracker_url_guard_blocks_unsafe_udp_and_http_ip_literals() {
+        assert!(!is_safe_tracker_url("udp://127.0.0.1:6969/announce", false));
+        assert!(!is_safe_tracker_url(
+            "udp://169.254.169.254:6969/announce",
+            false
+        ));
+        assert!(!is_safe_tracker_url("udp://[::1]:6969/announce", false));
+        assert!(!is_safe_tracker_url(
+            "http://169.254.169.254/announce",
+            false
+        ));
+        assert!(!is_safe_tracker_url(
+            "http://localhost:6969/announce",
+            false
+        ));
+        assert!(is_safe_tracker_url("udp://127.0.0.1:6969/announce", true));
+        assert!(is_safe_tracker_url(
+            "udp://tracker.opentrackr.org:1337/announce",
+            false
+        ));
+        assert!(is_safe_tracker_url(
+            "https://tracker.example.org/announce",
+            false
+        ));
     }
 
     #[test]

@@ -145,6 +145,10 @@ impl BitTorrentPluginConfig {
                     crate::reference::is_safe_peer_addr(parsed, self.allow_loopback_peers),
                     "announce_addr {addr:?} must be a routable ip:port (not unspecified/link-local/multicast)"
                 );
+                anyhow::ensure!(
+                    self.listen_port != 0,
+                    "announce_addr {addr:?} requires an explicit non-zero listen_port so the bound port matches"
+                );
             }
         }
         Ok(())
@@ -188,7 +192,11 @@ impl BitTorrentPluginConfig {
             registry.push(Arc::new(adapter));
         }
         if self.pirateface_enabled {
-            let adapter = PirateFaceIndex::new("pirateface", &self.pirateface_url)?;
+            let adapter = PirateFaceIndex::new(
+                "pirateface",
+                &self.pirateface_url,
+                self.allow_loopback_peers,
+            )?;
             registry.push(Arc::new(adapter));
         }
         if self.gossip_enabled {

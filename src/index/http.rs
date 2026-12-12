@@ -3,15 +3,19 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use url::Url;
 
-use crate::reference::parse_magnet_uri;
+use crate::reference::{build_magnet_uri, is_safe_tracker_url, parse_magnet_uri};
 
 /// Validate an index-supplied `magnet` string, backfilling missing v1/v2 infohashes
-/// from the parsed magnet URI and returning `(validated_magnet, parsed_trackers)`.
+/// from the parsed magnet URI, filtering all embedded `tr=` tracker URLs through
+/// [`is_safe_tracker_url`], and rebuilding a sanitized magnet URI so no unsafe
+/// trackers or web-seeds survive.
+///
 /// Non-magnet URLs (such as `http(s)://...`) are dropped to prevent SSRF via librqbit.
 pub(crate) fn validate_index_magnet(
     raw: Option<&str>,
     infohash_v1: &mut Option<String>,
     infohash_v2: &mut Option<String>,
+    allow_loopback_peers: bool,
 ) -> (Option<String>, Vec<String>) {
     let Some(raw) = raw else {
         return (None, Vec::new());
@@ -20,12 +24,22 @@ pub(crate) fn validate_index_magnet(
         return (None, Vec::new());
     };
     if infohash_v1.is_none() {
-        *infohash_v1 = Some(parsed.infohash_v1);
+        *infohash_v1 = Some(parsed.infohash_v1.clone());
     }
     if infohash_v2.is_none() {
-        *infohash_v2 = parsed.infohash_v2;
+        *infohash_v2 = parsed.infohash_v2.clone();
     }
-    (Some(raw.trim().to_string()), parsed.trackers)
+    let safe_trackers: Vec<String> = parsed
+        .trackers
+        .into_iter()
+        .filter(|tr| is_safe_tracker_url(tr, allow_loopback_peers))
+        .collect();
+    let rebuilt = build_magnet_uri(
+        Some(&parsed.infohash_v1),
+        parsed.infohash_v2.as_deref(),
+        &safe_trackers,
+    );
+    (rebuilt, safe_trackers)
 }
 
 /// Build an HTTP client with redirects disabled to prevent cross-origin SSRF.

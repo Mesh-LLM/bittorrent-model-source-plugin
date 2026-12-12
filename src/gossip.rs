@@ -263,6 +263,16 @@ impl GossipStore {
         Ok(hint)
     }
 
+    /// Remove a local hint when a seeded torrent is evicted.
+    pub fn remove_local_hint(&self, infohash_v1: &str) -> bool {
+        let needle = infohash_v1.trim().to_ascii_lowercase();
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.local_hints.remove(&needle).is_some()
+    }
+
     /// Remove all hints advertised by `peer_id` when that peer leaves the mesh.
     pub fn remove_peer(&self, peer_id: &str) -> usize {
         let mut guard = self
