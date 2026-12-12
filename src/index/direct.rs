@@ -81,6 +81,7 @@ pub fn candidate_from_torrent_bytes(
         trackers,
         direct_peers: Vec::new(),
         seeders: None,
+        attested_branches: Vec::new(),
         trusted_manifest: false,
     })
 }

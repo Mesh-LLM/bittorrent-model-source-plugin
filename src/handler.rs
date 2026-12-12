@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -28,9 +28,30 @@ use crate::gossip::{
 };
 use crate::index::IndexRegistry;
 use crate::range_reader::TorrentRangeReaderPool;
-use crate::reference::{TorrentRef, normalize_torrent_path, validate_commit_sha};
-use crate::seeding::MeshSeeder;
+use crate::reference::{
+    TorrentRef, normalize_torrent_path, strip_web_seeds_from_magnet, validate_commit_sha,
+    validate_sha256,
+};
+use crate::seeding::{MeshSeeder, SeedFileInput};
 use crate::types::{TorrentCandidate, TorrentDownloadOptions, TorrentFileEntry};
+
+/// How long a recently fetched BitTorrent hint stays eligible for `notify_cached`
+/// re-announcement when `mesh_seeding = "disabled"`.
+const RECENT_HINT_TTL: Duration = Duration::from_secs(5 * 60);
+/// Maximum cached recent-fetch hints retained awaiting `notify_cached`.
+const MAX_RECENT_HINTS: usize = 64;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RecentHintKey {
+    target: String,
+    sorted_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct RecentHintEntry {
+    hint: GossipTorrentHint,
+    recorded_at: Instant,
+}
 
 /// Shared runtime state owned by the BitTorrent plugin process.
 #[derive(Clone)]
@@ -42,7 +63,7 @@ pub struct PluginState {
     pub range_pool: Arc<TorrentRangeReaderPool>,
     pub active_fetches: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub known_peers: Arc<RwLock<HashSet<String>>>,
-    pub recent_hints: Arc<Mutex<HashMap<String, GossipTorrentHint>>>,
+    recent_hints: Arc<Mutex<HashMap<RecentHintKey, RecentHintEntry>>>,
     pub bytes_downloaded: Arc<AtomicU64>,
 }
 
@@ -59,6 +80,7 @@ impl PluginState {
         let gossip_index = Arc::new(GossipTorrentIndex::new(
             gossip.clone(),
             default_cfg.trust_mesh_gossip,
+            default_cfg.allow_loopback_peers,
         ));
         let indexes = default_cfg
             .build_index_registry(gossip_index)
@@ -76,11 +98,12 @@ impl PluginState {
         }
     }
 
-    /// Reconfigure the plugin from host-supplied `[plugin.config]` JSON.
+    /// Reconfigure the plugin from host-supplied `[plugin.settings]` JSON.
     pub async fn apply_config(&self, config: BitTorrentPluginConfig) -> Result<()> {
         let gossip_index = Arc::new(GossipTorrentIndex::new(
             self.gossip.clone(),
             config.trust_mesh_gossip,
+            config.allow_loopback_peers,
         ));
         let registry = config.build_index_registry(gossip_index)?;
         *self.config.write().await = config;
@@ -196,6 +219,10 @@ pub async fn handle_model_source_request(
     }
 }
 
+fn is_manifest_authoritative(cand: &TorrentCandidate) -> bool {
+    cand.source_index != "gossip" || cand.trusted_manifest
+}
+
 async fn handle_availability(
     state: &PluginState,
     repo: &str,
@@ -203,7 +230,12 @@ async fn handle_availability(
     file: Option<&str>,
 ) -> ModelSourceAvailability {
     let indexes = state.indexes.read().await.clone();
-    let candidates = indexes.resolve_repo(repo, revision).await;
+    let candidates: Vec<TorrentCandidate> = indexes
+        .resolve_repo(repo, revision)
+        .await
+        .into_iter()
+        .filter(is_manifest_authoritative)
+        .collect();
     let Some(best) = select_best_candidate(&candidates, revision, file) else {
         return ModelSourceAvailability::default();
     };
@@ -242,7 +274,7 @@ async fn handle_availability(
         revision: best.revision.clone(),
         content_id: best.canonical_infohash().map(str::to_string),
         size_bytes,
-        license_gate: Some(false),
+        license_gate: None,
         summary,
         metadata,
     }
@@ -329,22 +361,26 @@ async fn handle_describe(
     branch: Option<&str>,
 ) -> Result<ModelSourceDescription> {
     let indexes = state.indexes.read().await.clone();
-    let candidates = indexes.resolve_repo(repo, revision).await;
+    // Trust boundary (C1): untrusted mesh gossip must never supply SHA-256
+    // digests or commit revisions in `describe`.
+    let candidates: Vec<TorrentCandidate> = indexes
+        .resolve_repo(repo, revision)
+        .await
+        .into_iter()
+        .filter(is_manifest_authoritative)
+        .collect();
     let best = select_best_candidate(&candidates, revision, None)
-        .with_context(|| format!("no BitTorrent swarm found for {repo}"))?;
+        .with_context(|| format!("no trusted BitTorrent manifest found for {repo}"))?;
 
-    // Commit-membership authority rule (spec Section 7):
-    // - Never allow untrusted gossip to vouch for an unpinned branch on its own.
-    // - An HTTP index (or explicitly trusted mesh gossip) matching the requested
-    //   pinned commit vouches for `branch_contains_commit = Some(true)` when
-    //   `branch` is requested and the candidate carries a valid 40-hex commit.
+    // Branch membership (H4): return `Some(true)` ONLY when a non-gossip index
+    // explicitly attests `branch` in `attested_branches` for the requested commit.
     let branch_contains_commit = match branch {
-        Some(_) => {
-            let has_authoritative_source = best.source_index != "gossip" || best.trusted_manifest;
+        Some(want_branch) => {
             let requested_commit = revision.and_then(|r| validate_commit_sha(r).ok());
-            if has_authoritative_source
+            if best.source_index != "gossip"
                 && requested_commit.is_some()
                 && best.revision == requested_commit
+                && best.attested_branches.iter().any(|b| b == want_branch)
             {
                 Some(true)
             } else {
@@ -400,6 +436,161 @@ async fn handle_fetch(
     outcome
 }
 
+struct PreparedFetchTarget {
+    candidate: TorrentCandidate,
+    target_files: Vec<String>,
+    direct_selector: Option<String>,
+    repo_name: Option<String>,
+    authoritative_revision: Option<String>,
+    host_expected_sha256: HashMap<String, String>,
+}
+
+async fn resolve_fetch_target(
+    state: &PluginState,
+    fetch: &ModelSourceFetchRequest,
+) -> Result<PreparedFetchTarget> {
+    if let Some(uri) = fetch.direct_uri.as_deref() {
+        let parsed = TorrentRef::parse(uri).context("parse direct BitTorrent URI")?;
+        let direct_selector = fetch
+            .file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| parsed.file_path.clone());
+        return Ok(PreparedFetchTarget {
+            candidate: parsed.into_candidate(),
+            target_files: Vec::new(),
+            direct_selector,
+            repo_name: None,
+            authoritative_revision: None,
+            host_expected_sha256: HashMap::new(),
+        });
+    }
+
+    let repo = fetch
+        .repo
+        .as_deref()
+        .context("fetch request missing both direct_uri and repo")?;
+    let indexes = state.indexes.read().await.clone();
+    let candidates = indexes.resolve_repo(repo, fetch.revision.as_deref()).await;
+    let targets = requested_target_files(fetch);
+    let host_expected_sha256 = collect_host_expected_sha256(fetch, &targets)?;
+    let pinned_commit = fetch
+        .revision
+        .as_deref()
+        .and_then(|r| validate_commit_sha(r).ok());
+    let host_pins_all = !targets.is_empty()
+        && pinned_commit.is_some()
+        && targets.iter().all(|f| host_expected_sha256.contains_key(f));
+
+    let eligible: Vec<&TorrentCandidate> = candidates
+        .iter()
+        .filter(|cand| {
+            candidate_eligible_for_repo_fetch(
+                cand,
+                pinned_commit.as_deref(),
+                &targets,
+                &host_expected_sha256,
+                host_pins_all,
+            )
+        })
+        .collect();
+
+    let best = eligible
+        .into_iter()
+        .max_by_key(|cand| candidate_rank(cand))
+        .with_context(|| {
+            format!("no trusted BitTorrent swarm with verified digests satisfies {repo}")
+        })?
+        .clone();
+
+    let authoritative_revision = pinned_commit
+        .or_else(|| {
+            best.revision
+                .as_deref()
+                .and_then(|r| validate_commit_sha(r).ok())
+        })
+        .context("BitTorrent repo fetch requires a validated 40-hex commit revision")?;
+
+    Ok(PreparedFetchTarget {
+        candidate: best,
+        target_files: targets,
+        direct_selector: None,
+        repo_name: Some(repo.to_string()),
+        authoritative_revision: Some(authoritative_revision),
+        host_expected_sha256,
+    })
+}
+
+fn candidate_eligible_for_repo_fetch(
+    cand: &TorrentCandidate,
+    pinned_commit: Option<&str>,
+    targets: &[String],
+    host_expected_sha256: &HashMap<String, String>,
+    host_pins_all: bool,
+) -> bool {
+    let authoritative = is_manifest_authoritative(cand);
+    if !authoritative && !host_pins_all {
+        return false;
+    }
+    if let Some(want) = pinned_commit {
+        if authoritative && cand.revision.as_deref() != Some(want) {
+            return false;
+        }
+    } else if cand
+        .revision
+        .as_deref()
+        .and_then(|r| validate_commit_sha(r).ok())
+        .is_none()
+    {
+        return false;
+    }
+
+    if !cand.files.is_empty() && !targets.is_empty() {
+        let files_present = targets.iter().all(|f| cand.find_file(f).is_some());
+        if !files_present {
+            return false;
+        }
+    }
+
+    // Fail fast (M6 + C1): every requested repo file must have an authoritative
+    // SHA-256 from either the host's expected_files or a trusted manifest.
+    if targets.is_empty() {
+        return authoritative
+            && !cand.files.is_empty()
+            && cand.files.iter().all(|f| f.sha256.is_some());
+    }
+    targets.iter().all(|target| {
+        host_expected_sha256.contains_key(target)
+            || (authoritative
+                && cand
+                    .find_file(target)
+                    .and_then(|e| e.sha256.as_ref())
+                    .is_some())
+    })
+}
+
+fn collect_host_expected_sha256(
+    fetch: &ModelSourceFetchRequest,
+    targets: &[String],
+) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    for entry in &fetch.expected_files {
+        if let Some(raw_sha) = entry.expected_sha256.as_deref() {
+            let valid = validate_sha256(raw_sha)?;
+            map.insert(normalize_torrent_path(&entry.path), valid);
+        }
+    }
+    if let Some(raw_sha) = fetch.expected_sha256.as_deref()
+        && targets.len() == 1
+    {
+        let valid = validate_sha256(raw_sha)?;
+        map.entry(targets[0].clone()).or_insert(valid);
+    }
+    Ok(map)
+}
+
 async fn execute_fetch(
     state: &PluginState,
     cfg: &BitTorrentPluginConfig,
@@ -407,68 +598,49 @@ async fn execute_fetch(
     dest_dir: &Path,
     cancel_token: CancellationToken,
 ) -> Result<ModelSourceFetchResult> {
-    let (mut candidate, target_files, repo_name) = if let Some(uri) = fetch.direct_uri.as_deref() {
-        let parsed = TorrentRef::parse(uri).context("parse direct BitTorrent URI")?;
-        let mut targets = Vec::new();
-        if let Some(f) = fetch.file.as_deref().filter(|s| !s.trim().is_empty()) {
-            targets.push(normalize_torrent_path(f));
-        } else if let Some(f) = parsed.file_path.as_deref() {
-            targets.push(normalize_torrent_path(f));
-        }
-        let candidate = parsed.into_candidate();
-        (candidate, targets, None)
-    } else {
-        let repo = fetch
-            .repo
-            .as_deref()
-            .context("fetch request missing both direct_uri and repo")?;
-        let indexes = state.indexes.read().await.clone();
-        let candidates = indexes.resolve_repo(repo, fetch.revision.as_deref()).await;
-        let targets = requested_target_files(fetch);
-        let best =
-            select_best_candidate_for_files(&candidates, fetch.revision.as_deref(), &targets)
-                .with_context(|| {
-                    format!("no BitTorrent swarm satisfies requested files for {repo}")
-                })?;
-        (best.clone(), targets, Some(repo.to_string()))
-    };
+    let mut prepared = resolve_fetch_target(state, fetch).await?;
 
-    // Strip BEP-19 web-seeds if policy forbids them.
-    if !cfg.allow_web_seeds
-        && let Some(magnet) = candidate.magnet.as_deref()
-    {
-        candidate.magnet = Some(crate::reference::strip_web_seeds_from_magnet(magnet));
+    // Always strip BEP-19 web-seeds so magnets never silently issue HTTP requests.
+    if let Some(magnet) = prepared.candidate.magnet.as_deref() {
+        prepared.candidate.magnet = Some(strip_web_seeds_from_magnet(magnet));
     }
 
-    // Pool any live direct mesh peer addresses for this infohash from gossip.
-    if let Some(ih) = candidate.canonical_infohash() {
-        for addr in state.gossip.direct_peers_for_infohash(ih) {
-            if !candidate.direct_peers.contains(&addr) {
-                candidate.direct_peers.push(addr);
+    // Pool safe live direct mesh peer addresses for this infohash from gossip.
+    if let Some(ih) = prepared.candidate.canonical_infohash() {
+        for addr in state
+            .gossip
+            .direct_peers_for_infohash(ih, cfg.allow_loopback_peers)
+        {
+            if !prepared.candidate.direct_peers.contains(&addr) {
+                prepared.candidate.direct_peers.push(addr);
             }
         }
     }
 
     let mut options = TorrentDownloadOptions::new(dest_dir.to_path_buf());
-    options.target_files = target_files;
+    options.target_files = prepared.target_files;
     options.enable_dht = cfg.enable_dht;
     options.disable_trackers = cfg.disable_trackers;
     options.enable_lsd = cfg.enable_lsd;
     options.max_upload_bytes_per_sec = cfg.max_upload_bytes_per_sec;
     options.stall_timeout = cfg.stall_timeout();
-    options.initial_peers = candidate.direct_peers.clone();
+    options.total_timeout = fetch.timeout_ms.map(Duration::from_millis);
+    options.initial_peers = prepared.candidate.direct_peers.clone();
     options.cancel_token = Some(cancel_token);
-    if options.target_files.is_empty() && fetch.direct_uri.is_some() {
-        // Select the primary GGUF file automatically on bare magnets instead
-        // of pulling an entire 200 GiB multi-quant repository.
-        options.file_selector = Some(Arc::new(select_primary_gguf_for_direct_uri));
+    if fetch.direct_uri.is_some() {
+        let selector = prepared.direct_selector.clone();
+        options.file_selector = Some(Arc::new(move |files| match selector.as_deref() {
+            Some(sel) => select_files_for_direct_uri_selector(files, sel),
+            None => select_primary_gguf_for_direct_uri(files),
+        }));
     }
 
-    let download = download_torrent_files(&candidate, &options).await?;
+    let download = download_torrent_files(&prepared.candidate, &options).await?;
     state
         .bytes_downloaded
         .fetch_add(download.total_bytes, Ordering::Relaxed);
 
+    let authoritative_manifest = is_manifest_authoritative(&prepared.candidate);
     let mut out_files = Vec::with_capacity(download.files.len());
     let mut hint_files = Vec::with_capacity(download.files.len());
     for file in &download.files {
@@ -485,7 +657,17 @@ async fn execute_fetch(
             })?
             .to_string_lossy()
             .replace('\\', "/");
-        let sha256 = file.expected_sha256.clone();
+        // Digest provenance (C1): prefer host-supplied expected SHA-256, otherwise
+        // take the digest only from an authoritative manifest (never untrusted gossip).
+        let sha256 = prepared
+            .host_expected_sha256
+            .get(&rel)
+            .cloned()
+            .or_else(|| {
+                authoritative_manifest
+                    .then(|| file.expected_sha256.clone())
+                    .flatten()
+            });
         hint_files.push(TorrentFileEntry {
             path: rel.clone(),
             size_bytes: Some(file.size_bytes),
@@ -500,32 +682,55 @@ async fn execute_fetch(
         });
     }
 
-    // Remember this torrent so a subsequent `notify_cached` can gossip the
-    // verified infohash to mesh peers.
+    // Remember this torrent keyed by `(target, sorted_paths)` with a bounded TTL
+    // so `notify_cached` only re-announces when paths & digests actually match (M2).
     let hint = GossipTorrentHint {
-        repo: repo_name,
-        revision: candidate.revision.clone(),
+        repo: prepared.repo_name,
+        revision: prepared.authoritative_revision.clone(),
         infohash_v1: download.infohash_v1.clone(),
         infohash_v2: download.infohash_v2.clone(),
         files: hint_files,
-        trackers: candidate.trackers.clone(),
+        trackers: prepared.candidate.trackers.clone(),
         bt_peer_addr: None,
         announced_at_unix_ms: now_unix_ms(),
     };
-    state.recent_hints.lock().await.insert(
-        recent_hint_key(fetch.repo.as_deref(), fetch.direct_uri.as_deref()),
-        hint,
+    let key = recent_hint_key(
+        fetch.repo.as_deref(),
+        fetch.direct_uri.as_deref(),
+        out_files.iter().map(|f| f.relative_path.as_str()),
     );
+    record_recent_hint(state, key, hint).await;
 
     let primary_relative_path = out_files.first().map(|f| f.relative_path.clone());
     Ok(ModelSourceFetchResult {
-        revision: candidate.revision,
+        revision: prepared.authoritative_revision,
         content_id: Some(download.infohash_v1),
         files: out_files,
         primary_relative_path,
         total_bytes: download.total_bytes,
         elapsed_ms: download.elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
     })
+}
+
+async fn record_recent_hint(state: &PluginState, key: RecentHintKey, hint: GossipTorrentHint) {
+    let mut guard = state.recent_hints.lock().await;
+    guard.retain(|_, entry| entry.recorded_at.elapsed() < RECENT_HINT_TTL);
+    if !guard.contains_key(&key)
+        && guard.len() >= MAX_RECENT_HINTS
+        && let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.recorded_at)
+            .map(|(k, _)| k.clone())
+    {
+        guard.remove(&oldest);
+    }
+    guard.insert(
+        key,
+        RecentHintEntry {
+            hint,
+            recorded_at: Instant::now(),
+        },
+    );
 }
 
 async fn handle_read_range(
@@ -537,21 +742,41 @@ async fn handle_read_range(
     length: u64,
 ) -> Result<ModelSourceRangeResult> {
     let cfg = state.config.read().await.clone();
-    let indexes = state.indexes.read().await.clone();
-    let candidates = indexes.resolve_repo(repo, Some(revision)).await;
-    let mut candidate = select_best_candidate(&candidates, Some(revision), Some(file))
-        .with_context(|| format!("no BitTorrent swarm found for {repo}@{revision}/{file}"))?
-        .clone();
+    let mut candidate = match state.range_pool.cached_candidate(repo, revision).await {
+        Some(cached) if cached.files.is_empty() || cached.find_file(file).is_some() => cached,
+        _ => {
+            let indexes = state.indexes.read().await.clone();
+            let candidates: Vec<TorrentCandidate> = indexes
+                .resolve_repo(repo, Some(revision))
+                .await
+                .into_iter()
+                .filter(is_manifest_authoritative)
+                .collect();
+            let resolved = select_best_candidate(&candidates, Some(revision), Some(file))
+                .with_context(|| {
+                    format!("no trusted BitTorrent swarm found for {repo}@{revision}/{file}")
+                })?
+                .clone();
+            state
+                .range_pool
+                .cache_candidate(repo, revision, resolved.clone())
+                .await;
+            resolved
+        }
+    };
 
     if let Some(ih) = candidate.canonical_infohash() {
-        for addr in state.gossip.direct_peers_for_infohash(ih) {
+        for addr in state
+            .gossip
+            .direct_peers_for_infohash(ih, cfg.allow_loopback_peers)
+        {
             if !candidate.direct_peers.contains(&addr) {
                 candidate.direct_peers.push(addr);
             }
         }
     }
 
-    let mut options = TorrentDownloadOptions::new(std::env::temp_dir().join("mesh-llm-bt-range"));
+    let mut options = TorrentDownloadOptions::new(PathBuf::new());
     options.enable_dht = cfg.enable_dht;
     options.disable_trackers = cfg.disable_trackers;
     options.enable_lsd = cfg.enable_lsd;
@@ -580,47 +805,63 @@ async fn handle_notify_cached(
     let cfg = state.config.read().await.clone();
     let mut hints_to_broadcast = Vec::new();
 
-    // 1. Opt-in mesh-local seeding: create/serve a local torrent and advertise
-    //    `bt_peer_addr` over `mesh_channel("torrent-hints")`.
-    if cfg.mesh_seeding == MeshSeedingMode::Mesh {
-        for file in files {
-            let path = Path::new(&file.cached_path);
-            match state
-                .seeder
-                .seed_cached_file(
-                    &cfg,
-                    repo,
-                    revision,
-                    &file.relative_path,
-                    path,
-                    file.sha256.clone(),
-                )
-                .await
-            {
-                Ok(Some(hint)) => {
-                    if let Ok(saved) = state.gossip.record_local_hint(hint) {
-                        hints_to_broadcast.push(saved);
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        file = %file.relative_path,
-                        error = %err,
-                        "failed to start mesh-local seeding for cached model"
-                    );
+    // 1. Opt-in mesh-local seeding: seed the entire notified file set as one
+    //    torrent from a private hardlinked view and advertise `announce_addr`.
+    if cfg.mesh_seeding == MeshSeedingMode::Mesh && !files.is_empty() {
+        let inputs: Vec<SeedFileInput> = files
+            .iter()
+            .map(|f| SeedFileInput {
+                relative_path: f.relative_path.clone(),
+                cached_path: PathBuf::from(&f.cached_path),
+                sha256: f.sha256.clone(),
+            })
+            .collect();
+        match state
+            .seeder
+            .seed_cached_files(&cfg, repo, revision, &inputs)
+            .await
+        {
+            Ok(Some(hint)) => {
+                if let Ok(saved) = state
+                    .gossip
+                    .record_local_hint(hint, cfg.allow_loopback_peers)
+                {
+                    hints_to_broadcast.push(saved);
                 }
             }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = ?repo,
+                    error = %err,
+                    "failed to start mesh-local seeding for cached model"
+                );
+            }
         }
-    } else if cfg.gossip_enabled {
-        // 2. Seeding disabled, gossip enabled: re-announce verified infohash from
-        //    our recent BitTorrent fetch (no bt_peer_addr) so peers learn the swarm.
-        let key = recent_hint_key(repo, direct_uri);
-        if let Some(mut hint) = state.recent_hints.lock().await.remove(&key) {
+    } else if cfg.gossip_enabled && !files.is_empty() {
+        // 2. Seeding disabled, gossip enabled: re-announce only when a matching
+        //    non-expired recent BitTorrent fetch agrees on paths and digests (M2).
+        let key = recent_hint_key(
+            repo,
+            direct_uri,
+            files.iter().map(|f| f.relative_path.as_str()),
+        );
+        let maybe_entry = {
+            let mut guard = state.recent_hints.lock().await;
+            guard.retain(|_, entry| entry.recorded_at.elapsed() < RECENT_HINT_TTL);
+            guard.remove(&key)
+        };
+        if let Some(entry) = maybe_entry
+            && hint_matches_notified_files(&entry.hint, revision, files)
+        {
+            let mut hint = entry.hint;
             if let Some(rev) = revision.and_then(|r| validate_commit_sha(r).ok()) {
                 hint.revision = Some(rev);
             }
-            if let Ok(saved) = state.gossip.record_local_hint(hint) {
+            if let Ok(saved) = state
+                .gossip
+                .record_local_hint(hint, cfg.allow_loopback_peers)
+            {
                 hints_to_broadcast.push(saved);
             }
         }
@@ -641,11 +882,49 @@ async fn handle_notify_cached(
     }
 }
 
-fn recent_hint_key(repo: Option<&str>, direct_uri: Option<&str>) -> String {
-    if let Some(uri) = direct_uri {
+fn hint_matches_notified_files(
+    hint: &GossipTorrentHint,
+    notified_revision: Option<&str>,
+    notified_files: &[ModelSourceCachedFile],
+) -> bool {
+    if let (Some(hint_rev), Some(notified_rev)) = (
+        hint.revision.as_deref(),
+        notified_revision.and_then(|r| validate_commit_sha(r).ok()),
+    ) && !hint_rev.eq_ignore_ascii_case(&notified_rev)
+    {
+        return false;
+    }
+    for notified in notified_files {
+        let norm = normalize_torrent_path(&notified.relative_path);
+        let Some(recorded) = hint.files.iter().find(|f| f.path == norm) else {
+            return false;
+        };
+        if let (Some(want_sha), Some(got_sha)) =
+            (notified.sha256.as_deref(), recorded.sha256.as_deref())
+            && !want_sha.eq_ignore_ascii_case(got_sha)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn recent_hint_key<'a>(
+    repo: Option<&str>,
+    direct_uri: Option<&str>,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> RecentHintKey {
+    let target = if let Some(uri) = direct_uri {
         format!("uri:{uri}")
     } else {
-        format!("repo:{}", repo.unwrap_or(""))
+        format!("repo:{}", repo.unwrap_or("").to_ascii_lowercase())
+    };
+    let mut sorted_paths: Vec<String> = paths.into_iter().map(normalize_torrent_path).collect();
+    sorted_paths.sort();
+    sorted_paths.dedup();
+    RecentHintKey {
+        target,
+        sorted_paths,
     }
 }
 
@@ -663,6 +942,15 @@ fn requested_target_files(fetch: &ModelSourceFetchRequest) -> Vec<String> {
         .filter(|s| !s.trim().is_empty())
         .map(|f| vec![normalize_torrent_path(f)])
         .unwrap_or_default()
+}
+
+fn candidate_rank(cand: &TorrentCandidate) -> (bool, bool, bool, u32) {
+    (
+        cand.trusted_manifest,
+        !cand.direct_peers.is_empty(),
+        cand.torrent_url.is_some() || cand.torrent_bytes.is_some(),
+        cand.seeders.unwrap_or(0),
+    )
 }
 
 fn select_best_candidate<'a>(
@@ -687,50 +975,160 @@ fn select_best_candidate<'a>(
             }
             true
         })
-        .max_by_key(|cand| {
-            (
-                cand.trusted_manifest,
-                !cand.direct_peers.is_empty(),
-                cand.torrent_url.is_some() || cand.torrent_bytes.is_some(),
-                cand.seeders.unwrap_or(0),
-            )
-        })
+        .max_by_key(|cand| candidate_rank(cand))
 }
 
-fn select_best_candidate_for_files<'a>(
-    candidates: &'a [TorrentCandidate],
-    revision: Option<&str>,
-    target_files: &[String],
-) -> Option<&'a TorrentCandidate> {
-    let pinned_commit = revision.and_then(|r| validate_commit_sha(r).ok());
-    candidates
+/// Extract the logical family stem for split GGUF files like
+/// `model-Q4_K_M-00001-of-00003.gguf` -> `model-Q4_K_M`, returning `None`
+/// for non-split files.
+fn split_gguf_stem(path: &str) -> Option<String> {
+    let stripped = path
+        .strip_suffix(".gguf")
+        .or_else(|| path.strip_suffix(".GGUF"))?;
+    let (prefix, total_str) = stripped.rsplit_once("-of-")?;
+    let (stem, idx_str) = prefix.rsplit_once('-')?;
+    if idx_str.len() == 5
+        && total_str.len() == 5
+        && idx_str.bytes().all(|b| b.is_ascii_digit())
+        && total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(stem.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn expand_split_gguf_family(files: &[TorrentFileEntry], chosen_path: &str) -> Vec<String> {
+    let Some(stem) = split_gguf_stem(chosen_path) else {
+        return vec![chosen_path.to_string()];
+    };
+    let mut shards: Vec<String> = files
         .iter()
-        .filter(|cand| {
-            if let Some(want) = pinned_commit.as_deref()
-                && cand.revision.as_deref() != Some(want)
-            {
-                return false;
-            }
-            if !cand.files.is_empty() && !target_files.is_empty() {
-                return target_files.iter().all(|f| cand.find_file(f).is_some());
-            }
-            true
+        .filter(|entry| split_gguf_stem(&entry.path).as_deref() == Some(stem.as_str()))
+        .map(|entry| entry.path.clone())
+        .collect();
+    shards.sort();
+    if shards.is_empty() {
+        vec![chosen_path.to_string()]
+    } else {
+        shards
+    }
+}
+
+fn select_files_for_direct_uri_selector(
+    files: &[TorrentFileEntry],
+    raw_selector: &str,
+) -> Result<Vec<String>> {
+    let selector = normalize_torrent_path(raw_selector);
+    if selector.is_empty() {
+        return select_primary_gguf_for_direct_uri(files);
+    }
+
+    // 1. Exact path match, case-insensitive path match, or unique basename match.
+    if let Some(entry) = files
+        .iter()
+        .find(|e| e.path == selector)
+        .or_else(|| {
+            files
+                .iter()
+                .find(|e| e.path.eq_ignore_ascii_case(&selector))
         })
-        .max_by_key(|cand| {
-            (
-                cand.trusted_manifest,
-                !cand.direct_peers.is_empty(),
-                cand.torrent_url.is_some() || cand.torrent_bytes.is_some(),
-                cand.seeders.unwrap_or(0),
-            )
+        .or_else(|| unique_basename_entry(files, &selector))
+    {
+        return Ok(expand_split_gguf_family(files, &entry.path));
+    }
+
+    // 2. Quant/substring selector matching (e.g. `--file Q4_K_M`) over GGUF files,
+    //    grouping split GGUF shards into one family.
+    let needle_lower = selector.to_ascii_lowercase();
+    let allow_mmproj = needle_lower.contains("mmproj");
+    let matching: Vec<&TorrentFileEntry> = files
+        .iter()
+        .filter(|entry| {
+            let lower = entry.path.to_ascii_lowercase();
+            lower.ends_with(".gguf")
+                && (allow_mmproj || !lower.contains("mmproj"))
+                && lower.contains(&needle_lower)
         })
+        .collect();
+
+    if matching.is_empty() {
+        bail!("requested selector '{selector}' did not match any file in torrent metainfo");
+    }
+
+    let families = group_gguf_families(&matching);
+    if families.len() == 1 {
+        return Ok(families.into_values().next().unwrap_or_default());
+    }
+
+    // Disambiguate with token-boundary match (e.g. `Q4_K` vs `Q4_K_M`).
+    let token_matches: Vec<&TorrentFileEntry> = matching
+        .iter()
+        .copied()
+        .filter(|entry| contains_quant_token(&entry.path, &needle_lower))
+        .collect();
+    let token_families = group_gguf_families(&token_matches);
+    if token_families.len() == 1 {
+        return Ok(token_families.into_values().next().unwrap_or_default());
+    }
+
+    let names: Vec<&str> = matching.iter().take(5).map(|e| e.path.as_str()).collect();
+    bail!(
+        "selector '{selector}' matched multiple model files ({}); pass a more specific --file path",
+        names.join(", ")
+    );
+}
+
+fn unique_basename_entry<'a>(
+    files: &'a [TorrentFileEntry],
+    needle: &str,
+) -> Option<&'a TorrentFileEntry> {
+    let needle_name = Path::new(needle).file_name().and_then(|n| n.to_str())?;
+    let mut matches = files.iter().filter(|entry| {
+        Path::new(&entry.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(needle_name))
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn group_gguf_families(entries: &[&TorrentFileEntry]) -> BTreeMap<String, Vec<String>> {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        let key = split_gguf_stem(&entry.path).unwrap_or_else(|| entry.path.to_ascii_lowercase());
+        grouped.entry(key).or_default().push(entry.path.clone());
+    }
+    for list in grouped.values_mut() {
+        list.sort();
+        list.dedup();
+    }
+    grouped
+}
+
+fn contains_quant_token(path: &str, needle_lower: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(needle_lower) {
+        let start = offset + pos;
+        let end = start + needle_lower.len();
+        let left_ok = start == 0 || matches!(bytes[start - 1], b'-' | b'_' | b'.' | b'/');
+        let right_ok = end == bytes.len() || matches!(bytes[end], b'-' | b'_' | b'.' | b'/');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn select_primary_gguf_for_direct_uri(files: &[TorrentFileEntry]) -> Result<Vec<String>> {
     if files.len() == 1 {
         return Ok(vec![files[0].path.clone()]);
     }
-    let mut ggufs: Vec<&TorrentFileEntry> = files
+    let ggufs: Vec<&TorrentFileEntry> = files
         .iter()
         .filter(|entry| {
             let lower = entry.path.to_ascii_lowercase();
@@ -743,12 +1141,15 @@ fn select_primary_gguf_for_direct_uri(files: &[TorrentFileEntry]) -> Result<Vec<
             files.len()
         );
     }
+    let families = group_gguf_families(&ggufs);
+    let mut family_list: Vec<(String, Vec<String>)> = families.into_iter().collect();
     // Prefer Q4_K_M if present, otherwise first alphabetically.
-    ggufs.sort_by_key(|entry| {
-        let upper = entry.path.to_ascii_uppercase();
-        (!upper.contains("Q4_K_M"), entry.path.clone())
-    });
-    Ok(vec![ggufs[0].path.clone()])
+    family_list.sort_by_key(|(key, _)| (!key.contains("q4_k_m"), key.clone()));
+    Ok(family_list
+        .into_iter()
+        .next()
+        .map(|(_, paths)| paths)
+        .unwrap_or_default())
 }
 
 /// Expose the config schema helper for `src/plugin.rs`.

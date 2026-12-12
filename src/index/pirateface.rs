@@ -130,6 +130,7 @@ impl PirateFaceIndex {
             trackers,
             direct_peers: Vec::new(),
             seeders: entry.seeders,
+            attested_branches: Vec::new(),
             trusted_manifest,
         })
     }

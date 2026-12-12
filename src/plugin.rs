@@ -2,6 +2,7 @@
 //! `mesh_channel("torrent-hints")`, `plugin_status.v1`, `config_schema`, and
 //! CLI control operations (`status`, `hints`, `cancel`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -9,10 +10,11 @@ use mesh_llm_plugin::model_source::model_source;
 use mesh_llm_plugin::plugin_status::plugin_status;
 use mesh_llm_plugin::proto::{self, mesh_event};
 use mesh_llm_plugin::{
-    OperationRouter, PluginContext, PluginError, PluginInitializeRequest, PluginMetadata,
-    PluginRuntime, SimplePlugin, empty_object_schema, mesh_channel, mesh_event_peer_down,
-    mesh_event_peer_up, operation, operation_with_schema, plugin_manifest, plugin_server_info,
+    MeshVisibility, OperationRouter, PluginContext, PluginError, PluginInitializeRequest,
+    PluginMetadata, PluginRuntime, SimplePlugin, json_schema_operation, mesh_channel,
+    mesh_event_peer_down, mesh_event_peer_up, operation, plugin_manifest, plugin_server_info,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::config::BitTorrentPluginConfig;
@@ -23,6 +25,17 @@ use crate::handler::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STATUS_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
+const RANGE_REAPER_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_CONSECUTIVE_STATUS_ERRORS: u32 = 5;
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct EmptyArgs {}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct CancelArgs {
+    /// Active `fetch_id` to cancel.
+    fetch_id: String,
+}
 
 /// Run the standalone BitTorrent `model_source.v1` plugin over the host-provided
 /// plugin transport until the host disconnects.
@@ -52,18 +65,15 @@ pub fn build_bittorrent_plugin(name: impl Into<String>, state: PluginState) -> S
         mesh_event_peer_up(),
         mesh_event_peer_down(),
         manifest_config_schema(&plugin_name),
-        operation::<serde_json::Value>(
+        operation::<EmptyArgs>(
             "status",
-            "Return BitTorrent plugin transfer, gossip, and seeding status",
+            "Return live BitTorrent transfer, gossip, and seeding status",
         ),
-        operation::<serde_json::Value>(
+        operation::<EmptyArgs>(
             "hints",
             "List torrent hints currently learned over mesh gossip",
         ),
-        operation::<serde_json::Value>(
-            "cancel",
-            "Cancel an active BitTorrent download by fetch_id"
-        ),
+        operation::<CancelArgs>("cancel", "Cancel an active BitTorrent download by fetch_id",),
     ];
 
     let init_state = state.clone();
@@ -90,6 +100,11 @@ pub fn build_bittorrent_plugin(name: impl Into<String>, state: PluginState) -> S
         Box::pin(async move {
             let parsed = BitTorrentPluginConfig::from_settings_json(&req.settings_json)
                 .map_err(|err| PluginError::invalid_params(format!("{err:#}")))?;
+            if parsed.trust_mesh_gossip && req.mesh_visibility == MeshVisibility::Public {
+                return Err(PluginError::invalid_params(
+                    "trust_mesh_gossip = true is not permitted on public meshes",
+                ));
+            }
             state
                 .apply_config(parsed)
                 .await
@@ -100,25 +115,7 @@ pub fn build_bittorrent_plugin(name: impl Into<String>, state: PluginState) -> S
     .on_initialized(move |ctx| {
         let state = initialized_state.clone();
         Box::pin(async move {
-            if ctx.host_supports(mesh_llm_plugin::host_capabilities::PLUGIN_STATUS) {
-                let snapshot = state.status_snapshot().await;
-                let _ = ctx.publish_status(&snapshot, STATUS_FRESH_FOR).await;
-
-                // Periodically refresh the status snapshot in the background.
-                let mut bg_ctx = ctx.owned();
-                let bg_state = state.clone();
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(STATUS_PUBLISH_INTERVAL);
-                    interval.tick().await;
-                    loop {
-                        interval.tick().await;
-                        let snapshot = bg_state.status_snapshot().await;
-                        if bg_ctx.publish_status(&snapshot, STATUS_FRESH_FOR).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
+            spawn_background_tasks(&state, ctx).await;
             Ok(())
         })
     })
@@ -146,9 +143,57 @@ pub fn build_bittorrent_plugin(name: impl Into<String>, state: PluginState) -> S
     })
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct CancelArgs {
-    fetch_id: String,
+async fn spawn_background_tasks(state: &PluginState, ctx: &mut PluginContext<'_>) {
+    // Background idle-session reaper for Phase 3 range-reader sessions.
+    let weak_pool = Arc::downgrade(&state.range_pool);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(RANGE_REAPER_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(pool) = weak_pool.upgrade() else {
+                break;
+            };
+            pool.evict_idle().await;
+        }
+    });
+
+    if !ctx.host_supports(mesh_llm_plugin::host_capabilities::PLUGIN_STATUS) {
+        return;
+    }
+
+    let snapshot = state.status_snapshot().await;
+    let _ = ctx.publish_status(&snapshot, STATUS_FRESH_FOR).await;
+
+    // Periodically refresh the status snapshot in the background,
+    // tolerating transient publish errors without permanently stopping.
+    let mut bg_ctx = ctx.owned();
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(STATUS_PUBLISH_INTERVAL);
+        interval.tick().await;
+        let mut consecutive_errors = 0u32;
+        loop {
+            interval.tick().await;
+            let snapshot = bg_state.status_snapshot().await;
+            match bg_ctx.publish_status(&snapshot, STATUS_FRESH_FOR).await {
+                Ok(_) => {
+                    consecutive_errors = 0;
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    tracing::debug!(
+                        consecutive_errors,
+                        error = %err,
+                        "failed to publish BitTorrent plugin status snapshot"
+                    );
+                    if consecutive_errors >= MAX_CONSECUTIVE_STATUS_ERRORS {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn build_control_router(state: PluginState) -> OperationRouter {
@@ -156,12 +201,11 @@ fn build_control_router(state: PluginState) -> OperationRouter {
 
     let status_state = state.clone();
     router.add_json(
-        operation_with_schema(
+        json_schema_operation::<EmptyArgs>(
             "status",
             "Return live BitTorrent transfer, gossip, and seeding status",
-            empty_object_schema(),
         ),
-        move |_args: serde_json::Value, _ctx| {
+        move |_args: EmptyArgs, _ctx| {
             let state = status_state.clone();
             Box::pin(async move { Ok(state.status_snapshot().await) })
         },
@@ -169,12 +213,11 @@ fn build_control_router(state: PluginState) -> OperationRouter {
 
     let hints_state = state.clone();
     router.add_json(
-        operation_with_schema(
+        json_schema_operation::<EmptyArgs>(
             "hints",
-            "List verified torrent hints received from mesh peers",
-            empty_object_schema(),
+            "List torrent hints currently learned over mesh gossip",
         ),
-        move |_args: serde_json::Value, _ctx| {
+        move |_args: EmptyArgs, _ctx| {
             let state = hints_state.clone();
             Box::pin(async move {
                 let hints = state.gossip.list_all_hints();
@@ -185,19 +228,9 @@ fn build_control_router(state: PluginState) -> OperationRouter {
 
     let cancel_state = state;
     router.add_json(
-        operation_with_schema(
+        json_schema_operation::<CancelArgs>(
             "cancel",
             "Cancel an active BitTorrent download by fetch_id",
-            serde_json::json!({
-                "type": "object",
-                "required": ["fetch_id"],
-                "properties": {
-                    "fetch_id": { "type": "string", "description": "Active fetch_id to cancel" }
-                }
-            })
-            .as_object()
-            .cloned()
-            .unwrap_or_default(),
         ),
         move |args: CancelArgs, _ctx| {
             let state = cancel_state.clone();
@@ -233,7 +266,11 @@ async fn handle_channel_message(
 
     match parsed {
         TorrentHintMessage::Announce { hint } => {
-            if let Err(err) = state.gossip.record_peer_hint(&message.source_peer_id, hint) {
+            if let Err(err) = state.gossip.record_peer_hint(
+                &message.source_peer_id,
+                hint,
+                cfg.allow_loopback_peers,
+            ) {
                 tracing::debug!(
                     peer = %message.source_peer_id,
                     error = %err,

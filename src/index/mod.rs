@@ -48,23 +48,36 @@ impl IndexRegistry {
         self.indexes.iter().map(|idx| idx.name()).collect()
     }
 
-    /// Query every configured index in order, collecting all candidates while
-    /// logging and skipping transient errors from individual indexes.
+    /// Query every configured index concurrently, preserving configured index
+    /// priority order while logging and skipping transient errors from
+    /// individual indexes.
     pub async fn resolve_repo(&self, repo: &str, revision: Option<&str>) -> Vec<TorrentCandidate> {
-        let mut candidates = Vec::new();
-        for index in &self.indexes {
-            match index.resolve_repo(repo, revision).await {
-                Ok(found) => candidates.extend(found),
-                Err(error) => {
-                    tracing::warn!(
-                        index = index.name(),
-                        repo,
-                        revision = revision.unwrap_or(""),
-                        "torrent index resolution failed: {error:#}"
-                    );
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, index) in self.indexes.iter().cloned().enumerate() {
+            let repo = repo.to_string();
+            let revision = revision.map(str::to_string);
+            tasks.spawn(async move {
+                let res = index.resolve_repo(&repo, revision.as_deref()).await;
+                (idx, index.name().to_string(), res)
+            });
+        }
+
+        let mut per_index: Vec<Vec<TorrentCandidate>> = vec![Vec::new(); self.indexes.len()];
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((idx, name, outcome)) = joined {
+                match outcome {
+                    Ok(found) => per_index[idx] = found,
+                    Err(error) => {
+                        tracing::warn!(
+                            index = %name,
+                            repo,
+                            revision = revision.unwrap_or(""),
+                            "torrent index resolution failed: {error:#}"
+                        );
+                    }
                 }
             }
         }
-        candidates
+        per_index.into_iter().flatten().collect()
     }
 }

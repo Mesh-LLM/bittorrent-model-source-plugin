@@ -1,54 +1,82 @@
 //! Phase 3: Piece-selective BitTorrent byte-range reader (`read_range`).
 //!
 //! Backs `ModelSourceRequest::ReadRange` without downloading an entire multi-GB
-//! GGUF: opens (or reuses from a bounded 2-slot LRU pool with 10-minute idle
-//! eviction, matching MeshLLM's `ClaimedModels` cache) a read-only `librqbit`
-//! session, calls `ManagedTorrent::stream(file_id)`, seeks to `offset`, and
-//! reads only the pieces overlapping `[offset, offset + length)`.
+//! GGUF:
+//! - Adds each torrent with `only_files: Some(vec![])` and `paused: true` so
+//!   `librqbit` performs ZERO background whole-file downloads.
+//! - Registers a pooled `FileStream` per `(session, file_id)` BEFORE unpausing,
+//!   eliminating the peer-disconnect race between consecutive range reads, and
+//!   parks the stream at `SeekFrom::End(0)` after every read so zero extra
+//!   pieces are fetched while idle.
+//! - Maintains a bounded 2-slot LRU session pool with 10-minute idle eviction,
+//!   per-key open locking (eliminating concurrent open races), RAII staging
+//!   cleanup, a private `0700` staging root, and a candidate cache.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use librqbit::{
     AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::Mutex;
 
-use crate::engine::{
-    load_torrent_bytes, match_selected_file_indices, parse_validated_file_entries,
-};
+trait AsyncReadSeek: AsyncRead + AsyncSeek {}
+impl<T: AsyncRead + AsyncSeek> AsyncReadSeek for T {}
+type BoxedFileStream = Box<dyn AsyncReadSeek + Send + Unpin>;
+
+use crate::engine::{load_torrent_bytes, parse_validated_file_entries};
 use crate::reference::{build_magnet_uri, parse_magnet_uri, strip_web_seeds_from_magnet};
+use crate::seeding::private_plugin_cache_dir;
 use crate::types::{TorrentCandidate, TorrentDownloadOptions};
 
 /// Maximum open range-read torrent sessions retained concurrently.
 const MAX_OPEN_RANGE_SESSIONS: usize = 2;
 /// Idle timeout after which a cached range-read torrent session is evicted.
 const RANGE_SESSION_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
-/// Hard cap on a single byte-range read (16 MiB).
-pub const MAX_RANGE_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// TTL for cached `(repo, revision) -> TorrentCandidate` resolutions.
+const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Hard cap on a single byte-range read (8 MiB -> ~10.7 MiB base64, safely
+/// inside MeshLLM's 16 MiB plugin RPC frame cap).
+pub const MAX_RANGE_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 struct OpenRangeSession {
     session: Arc<Session>,
     handle: Arc<ManagedTorrent>,
     file_indices: HashMap<String, (usize, u64)>,
+    streams: Mutex<HashMap<usize, Arc<Mutex<BoxedFileStream>>>>,
+    unpaused: AtomicBool,
     staging_dir: PathBuf,
-    last_used: Instant,
+    last_used: Mutex<Instant>,
+}
+
+struct CachedCandidate {
+    candidate: TorrentCandidate,
+    cached_at: Instant,
 }
 
 /// Bounded LRU pool of open read-only BitTorrent sessions for sparse byte-range reads.
 pub struct TorrentRangeReaderPool {
-    entries: Mutex<HashMap<String, OpenRangeSession>>,
+    staging_root: PathBuf,
+    entries: Mutex<HashMap<String, Arc<OpenRangeSession>>>,
+    open_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    candidate_cache: Mutex<HashMap<(String, String), CachedCandidate>>,
 }
 
 impl Default for TorrentRangeReaderPool {
     fn default() -> Self {
+        let staging_root = private_plugin_cache_dir("range-staging");
+        sweep_stale_range_dirs(&staging_root);
         Self {
+            staging_root,
             entries: Mutex::new(HashMap::new()),
+            open_locks: Mutex::new(HashMap::new()),
+            candidate_cache: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -62,8 +90,63 @@ impl TorrentRangeReaderPool {
         self.entries.lock().await.len()
     }
 
+    pub async fn cached_candidate(&self, repo: &str, revision: &str) -> Option<TorrentCandidate> {
+        let key = (repo.to_ascii_lowercase(), revision.to_ascii_lowercase());
+        let mut guard = self.candidate_cache.lock().await;
+        if let Some(entry) = guard.get(&key) {
+            if entry.cached_at.elapsed() < CANDIDATE_CACHE_TTL {
+                return Some(entry.candidate.clone());
+            }
+            guard.remove(&key);
+        }
+        None
+    }
+
+    pub async fn cache_candidate(&self, repo: &str, revision: &str, candidate: TorrentCandidate) {
+        let key = (repo.to_ascii_lowercase(), revision.to_ascii_lowercase());
+        let mut guard = self.candidate_cache.lock().await;
+        if guard.len() >= 32 {
+            guard.retain(|_, v| v.cached_at.elapsed() < CANDIDATE_CACHE_TTL);
+        }
+        guard.insert(
+            key,
+            CachedCandidate {
+                candidate,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Evict idle range sessions whose `last_used` exceeded [`RANGE_SESSION_IDLE_TTL`].
+    pub async fn evict_idle(&self) {
+        let candidates: Vec<(String, Arc<OpenRangeSession>)> = {
+            let guard = self.entries.lock().await;
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let now = Instant::now();
+        let mut stale_keys = Vec::new();
+        for (key, entry) in candidates {
+            let last = *entry.last_used.lock().await;
+            if now.duration_since(last) >= RANGE_SESSION_IDLE_TTL {
+                stale_keys.push(key);
+            }
+        }
+        if stale_keys.is_empty() {
+            return;
+        }
+        let evicted = {
+            let mut guard = self.entries.lock().await;
+            stale_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect::<Vec<_>>()
+        };
+        stop_evicted(evicted).await;
+    }
+
     /// Read `[offset, offset + length)` from `file_path` inside `candidate`
-    /// using piece-selective BitTorrent streaming (`ManagedTorrent::stream`).
+    /// using piece-selective BitTorrent streaming (`ManagedTorrent::stream`
+    /// with `only_files: Some(vec![])`).
     ///
     /// Returns `(bytes, total_file_size)`.
     pub async fn read_range(
@@ -85,7 +168,7 @@ impl TorrentRangeReaderPool {
             .or_else(|| candidate.magnet.clone())
             .context("range-read candidate has no infohash, torrent_url, or magnet")?;
 
-        let (handle, file_id, total_size) = self
+        let (entry, file_id, total_size) = self
             .get_or_open(&cache_key, candidate, file_path, options)
             .await?;
 
@@ -99,20 +182,29 @@ impl TorrentRangeReaderPool {
             options.stall_timeout
         };
 
-        let bytes = tokio::time::timeout(timeout, async move {
-            let mut stream = handle
-                .stream(file_id)
-                .await
-                .context("open BitTorrent FileStream")?;
+        let file_stream = get_or_open_stream(&entry, file_id).await?;
+        let bytes = tokio::time::timeout(timeout, async {
+            let mut stream = file_stream.lock().await;
             stream
                 .seek(SeekFrom::Start(offset))
                 .await
                 .context("seek BitTorrent FileStream")?;
+            if !entry.unpaused.swap(true, Ordering::AcqRel) {
+                entry
+                    .session
+                    .unpause(&entry.handle)
+                    .await
+                    .context("unpause range_read torrent")?;
+            }
             let mut buf = vec![0u8; to_read];
-            stream
+            let read_res = stream
                 .read_exact(&mut buf)
                 .await
-                .context("read requested byte range from BitTorrent FileStream")?;
+                .context("read requested byte range from BitTorrent FileStream");
+            // Park stream at EOF immediately so librqbit stops lookahead and
+            // fetches zero additional pieces while keeping peers connected.
+            let _ = stream.seek(SeekFrom::End(0)).await;
+            read_res?;
             Ok::<Vec<u8>, anyhow::Error>(buf)
         })
         .await
@@ -123,6 +215,7 @@ impl TorrentRangeReaderPool {
             )
         })??;
 
+        *entry.last_used.lock().await = Instant::now();
         Ok((bytes, total_size))
     }
 
@@ -132,52 +225,46 @@ impl TorrentRangeReaderPool {
         candidate: &TorrentCandidate,
         file_path: &str,
         options: &TorrentDownloadOptions,
-    ) -> Result<(Arc<ManagedTorrent>, usize, u64)> {
-        let mut evicted = Vec::new();
-        {
-            let mut guard = self.entries.lock().await;
-            let now = Instant::now();
-            let stale_keys: Vec<String> = guard
-                .iter()
-                .filter(|(k, v)| {
-                    k.as_str() != cache_key
-                        && now.duration_since(v.last_used) >= RANGE_SESSION_IDLE_TTL
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in stale_keys {
-                if let Some(removed) = guard.remove(&key) {
-                    evicted.push(removed);
-                }
-            }
-            if let Some(entry) = guard.get_mut(cache_key) {
-                entry.last_used = now;
-                if let Some(&(file_id, size)) = entry.file_indices.get(file_path) {
-                    return Ok((entry.handle.clone(), file_id, size));
-                }
-                // Try case-insensitive / basename match on already-open torrent.
-                if let Some(&(file_id, size)) = lookup_file_index(&entry.file_indices, file_path) {
-                    return Ok((entry.handle.clone(), file_id, size));
-                }
-                bail!("file {file_path:?} not found in open BitTorrent session");
-            }
+    ) -> Result<(Arc<OpenRangeSession>, usize, u64)> {
+        // Fast path: already open in pool.
+        if let Some(hit) = self.try_lookup_open(cache_key, file_path).await? {
+            return Ok(hit);
         }
-        stop_evicted(evicted).await;
 
-        let opened = open_range_session(candidate, file_path, options).await?;
+        // Per-key open lock serializes concurrent cold opens for the same torrent
+        // so we never open duplicate sessions or leak staging directories.
+        let key_lock = {
+            let mut locks = self.open_locks.lock().await;
+            locks
+                .entry(cache_key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _open_guard = key_lock.lock().await;
+
+        // Re-check after acquiring the per-key lock.
+        if let Some(hit) = self.try_lookup_open(cache_key, file_path).await? {
+            return Ok(hit);
+        }
+
+        self.evict_idle().await;
+
+        let opened = Arc::new(open_range_session(&self.staging_root, candidate, options).await?);
         let &(file_id, size) = lookup_file_index(&opened.file_indices, file_path)
             .with_context(|| format!("file {file_path:?} not found in opened torrent"))?;
-        let handle = opened.handle.clone();
 
         let mut overflow = Vec::new();
         {
             let mut guard = self.entries.lock().await;
             while guard.len() >= MAX_OPEN_RANGE_SESSIONS {
-                if let Some(lru_key) = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(k, _)| k.clone())
-                {
+                let mut oldest: Option<(String, Instant)> = None;
+                for (k, entry) in guard.iter() {
+                    let ts = *entry.last_used.lock().await;
+                    if oldest.as_ref().is_none_or(|(_, best)| ts < *best) {
+                        oldest = Some((k.clone(), ts));
+                    }
+                }
+                if let Some((lru_key, _)) = oldest {
                     if let Some(removed) = guard.remove(&lru_key) {
                         overflow.push(removed);
                     }
@@ -185,19 +272,94 @@ impl TorrentRangeReaderPool {
                     break;
                 }
             }
-            guard.insert(cache_key.to_string(), opened);
+            if let Some(previous) = guard.insert(cache_key.to_string(), opened.clone()) {
+                overflow.push(previous);
+            }
         }
         stop_evicted(overflow).await;
 
-        Ok((handle, file_id, size))
+        Ok((opened, file_id, size))
+    }
+
+    async fn try_lookup_open(
+        &self,
+        cache_key: &str,
+        file_path: &str,
+    ) -> Result<Option<(Arc<OpenRangeSession>, usize, u64)>> {
+        let entry = {
+            let guard = self.entries.lock().await;
+            guard.get(cache_key).cloned()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        *entry.last_used.lock().await = Instant::now();
+        let &(file_id, size) = lookup_file_index(&entry.file_indices, file_path)
+            .with_context(|| format!("file {file_path:?} not found in open BitTorrent session"))?;
+        Ok(Some((entry, file_id, size)))
     }
 
     pub async fn shutdown(&self) {
-        let all: Vec<OpenRangeSession> = {
+        let all: Vec<Arc<OpenRangeSession>> = {
             let mut guard = self.entries.lock().await;
             guard.drain().map(|(_, v)| v).collect()
         };
+        self.candidate_cache.lock().await.clear();
         stop_evicted(all).await;
+    }
+}
+
+async fn get_or_open_stream(
+    entry: &OpenRangeSession,
+    file_id: usize,
+) -> Result<Arc<Mutex<BoxedFileStream>>> {
+    let mut guard = entry.streams.lock().await;
+    if let Some(existing) = guard.get(&file_id) {
+        return Ok(existing.clone());
+    }
+    let stream = entry
+        .handle
+        .clone()
+        .stream(file_id)
+        .await
+        .context("open BitTorrent FileStream")?;
+    let wrapped: Arc<Mutex<BoxedFileStream>> = Arc::new(Mutex::new(Box::new(stream)));
+    guard.insert(file_id, wrapped.clone());
+    Ok(wrapped)
+}
+
+struct RangeStagingGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl RangeStagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RangeStagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn sweep_stale_range_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.starts_with("range-")) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -215,11 +377,11 @@ fn lookup_file_index<'a>(
     {
         return Some(found);
     }
-    let basename = std::path::Path::new(&normalized)
+    let basename = Path::new(&normalized)
         .file_name()
         .and_then(|n| n.to_str())?;
     let mut matches = indices.iter().filter(|(k, _)| {
-        std::path::Path::new(k)
+        Path::new(k)
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case(basename))
@@ -229,14 +391,13 @@ fn lookup_file_index<'a>(
 }
 
 async fn open_range_session(
+    staging_root: &Path,
     candidate: &TorrentCandidate,
-    file_path: &str,
     options: &TorrentDownloadOptions,
 ) -> Result<OpenRangeSession> {
-    let staging_dir = options
-        .staging_root
-        .join(format!("range-{}", uuid::Uuid::new_v4()));
+    let staging_dir = staging_root.join(format!("range-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&staging_dir)?;
+    let mut staging_guard = RangeStagingGuard::new(staging_dir.clone());
 
     let session_opts = SessionOptions {
         dht: options.enable_dht.then_some(DhtSessionConfig {
@@ -263,10 +424,9 @@ async fn open_range_session(
         }
     }
 
-    let (add_torrent, only_files) = if let Some(torrent_bytes) = preloaded_bytes {
-        let entries = parse_validated_file_entries(&torrent_bytes)?;
-        let selected = match_selected_file_indices(&entries, &[file_path.to_string()])?;
-        (AddTorrent::from_bytes(torrent_bytes), selected)
+    let add_torrent = if let Some(torrent_bytes) = preloaded_bytes {
+        let _ = parse_validated_file_entries(&torrent_bytes)?;
+        AddTorrent::from_bytes(torrent_bytes)
     } else {
         let magnet = match candidate.magnet.as_deref() {
             Some(raw) => {
@@ -286,13 +446,17 @@ async fn open_range_session(
                 .context("build magnet URI for range_read")?
             }
         };
-        (AddTorrent::from_url(magnet), None)
+        AddTorrent::from_url(magnet)
     };
 
+    // Pass `only_files: Some(vec![])` AND `paused: true` so librqbit downloads
+    // ZERO background pieces and does not race peer connections before the first
+    // `FileStream` is registered.
     let add_opts = AddTorrentOptions {
+        paused: true,
         output_folder: Some(staging_dir.display().to_string()),
         overwrite: true,
-        only_files,
+        only_files: Some(Vec::new()),
         disable_trackers: options.disable_trackers,
         trackers: if options.disable_trackers {
             None
@@ -310,17 +474,34 @@ async fn open_range_session(
     } else {
         options.stall_timeout
     };
-    let response = tokio::time::timeout(timeout, session.add_torrent(add_torrent, Some(add_opts)))
+    let handle =
+        match tokio::time::timeout(timeout, session.add_torrent(add_torrent, Some(add_opts))).await
+        {
+            Ok(Ok(response)) => match response.into_handle() {
+                Some(handle) => handle,
+                None => {
+                    session.stop().await;
+                    bail!("librqbit returned no torrent handle for range_read");
+                }
+            },
+            Ok(Err(err)) => {
+                session.stop().await;
+                return Err(err).context("add torrent for range_read");
+            }
+            Err(_) => {
+                session.stop().await;
+                bail!("timed out opening torrent for range_read");
+            }
+        };
+
+    if let Err(err) = tokio::time::timeout(timeout, handle.wait_until_initialized())
         .await
-        .map_err(|_| anyhow::anyhow!("timed out opening torrent for range_read"))?
-        .context("add torrent for range_read")?;
-    let handle = response
-        .into_handle()
-        .context("librqbit returned no torrent handle for range_read")?;
-    tokio::time::timeout(timeout, handle.wait_until_initialized())
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out initializing torrent for range_read"))?
-        .context("initialize torrent for range_read")?;
+        .map_err(|_| anyhow::anyhow!("timed out initializing torrent for range_read"))
+        .and_then(|res| res.context("initialize torrent for range_read"))
+    {
+        session.stop().await;
+        return Err(err);
+    }
 
     let mut file_indices = HashMap::new();
     handle.with_metadata(|meta| {
@@ -331,17 +512,21 @@ async fn open_range_session(
         }
     })?;
 
+    staging_guard.disarm();
     Ok(OpenRangeSession {
         session,
         handle,
         file_indices,
+        streams: Mutex::new(HashMap::new()),
+        unpaused: AtomicBool::new(false),
         staging_dir,
-        last_used: Instant::now(),
+        last_used: Mutex::new(Instant::now()),
     })
 }
 
-async fn stop_evicted(entries: Vec<OpenRangeSession>) {
+async fn stop_evicted(entries: Vec<Arc<OpenRangeSession>>) {
     for entry in entries {
+        entry.streams.lock().await.clear();
         entry.session.stop().await;
         let _ = std::fs::remove_dir_all(&entry.staging_dir);
     }

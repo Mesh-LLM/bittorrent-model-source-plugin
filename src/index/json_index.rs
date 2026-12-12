@@ -7,8 +7,8 @@ use crate::index::http::{
     build_index_http_client, ensure_same_origin, read_bounded_response, validate_index_magnet,
 };
 use crate::reference::{
-    normalize_torrent_path, parse_infohash_v1, parse_infohash_v2, safe_relative_path,
-    validate_commit_sha, validate_sha256,
+    is_safe_peer_addr, is_safe_tracker_url, normalize_torrent_path, parse_infohash_v1,
+    parse_infohash_v2, safe_relative_path, validate_commit_sha, validate_sha256,
 };
 use crate::types::{MAX_INDEX_JSON_BYTES, TorrentCandidate, TorrentFileEntry};
 
@@ -20,15 +20,21 @@ use crate::types::{MAX_INDEX_JSON_BYTES, TorrentCandidate, TorrentFileEntry};
 pub struct GenericJsonTorrentIndex {
     name: String,
     base_url: String,
+    allow_loopback_peers: bool,
     client: reqwest::Client,
 }
 
 impl GenericJsonTorrentIndex {
-    pub fn new(name: impl Into<String>, base_url: impl Into<String>) -> Result<Self> {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        allow_loopback_peers: bool,
+    ) -> Result<Self> {
         let client = build_index_http_client(15)?;
         Ok(Self {
             name: name.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            allow_loopback_peers,
             client,
         })
     }
@@ -106,6 +112,8 @@ struct JsonIndexTorrent {
     trackers: Vec<String>,
     #[serde(default)]
     direct_peers: Vec<String>,
+    #[serde(default)]
+    branches: Vec<String>,
     #[serde(default)]
     files: Vec<JsonIndexFile>,
 }
@@ -216,11 +224,25 @@ impl GenericJsonTorrentIndex {
                 merkle_root,
             });
         }
+        let trackers: Vec<String> = entry
+            .trackers
+            .into_iter()
+            .filter(|tr| is_safe_tracker_url(tr, self.allow_loopback_peers))
+            .take(8)
+            .collect();
         let direct_peers: Vec<std::net::SocketAddr> = entry
             .direct_peers
             .iter()
             .take(8)
             .filter_map(|raw| raw.trim().parse().ok())
+            .filter(|addr| is_safe_peer_addr(*addr, self.allow_loopback_peers))
+            .collect();
+        let attested_branches: Vec<String> = entry
+            .branches
+            .into_iter()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty() && !b.chars().any(|c| c.is_control()))
+            .take(16)
             .collect();
         let trusted_manifest = !files.is_empty() && files.iter().all(|f| f.sha256.is_some());
         Some(TorrentCandidate {
@@ -232,9 +254,10 @@ impl GenericJsonTorrentIndex {
             torrent_bytes: None,
             revision,
             files,
-            trackers: entry.trackers,
+            trackers,
             direct_peers,
             seeders: entry.seeders,
+            attested_branches,
             trusted_manifest,
         })
     }

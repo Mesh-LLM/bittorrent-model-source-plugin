@@ -58,12 +58,20 @@ pub(crate) fn ensure_same_origin(base_url: &str, target_url: &str) -> Result<Url
     Ok(target)
 }
 
-/// Read an HTTP response body up to `max_bytes`, failing closed if the payload exceeds the cap.
+/// Read an HTTP response body up to `max_bytes`, failing closed on redirects,
+/// non-2xx statuses, or payloads exceeding the cap.
 pub(crate) async fn read_bounded_response(
     mut response: reqwest::Response,
     max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>> {
+    let status = response.status();
+    if status.is_redirection() {
+        bail!("{label} returned unexpected HTTP redirect ({status}); redirects are disabled");
+    }
+    if !status.is_success() {
+        bail!("{label} returned non-success HTTP status {status}");
+    }
     if let Some(len) = response.content_length()
         && len > max_bytes as u64
     {

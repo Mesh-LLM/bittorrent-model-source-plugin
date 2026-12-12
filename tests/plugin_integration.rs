@@ -5,6 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use librqbit::{
@@ -17,7 +18,8 @@ use mesh_llm_bittorrent::handler::PluginState;
 use mesh_llm_bittorrent::plugin::build_bittorrent_plugin;
 use mesh_llm_bittorrent::types::TorrentFileEntry;
 use mesh_llm_plugin::model_source::{
-    ModelSourceExpectedFile, ModelSourceFetchRequest, ModelSourceRequest, ModelSourceResponse,
+    ModelSourceCachedFile, ModelSourceExpectedFile, ModelSourceFetchRequest, ModelSourceRequest,
+    ModelSourceResponse,
 };
 use mesh_llm_plugin::{
     LocalStream, PROTOCOL_VERSION, PluginRuntime, proto, read_envelope, write_envelope,
@@ -79,15 +81,10 @@ async fn start_loopback_seeder(root_dir: &Path, name: &str) -> LoopbackSeeder {
         .listen_addr()
         .expect("seeder must bind a TCP listen addr");
 
-    let parent = if root_dir.is_dir() {
-        root_dir.parent().unwrap_or(root_dir).to_path_buf()
-    } else {
-        root_dir.parent().unwrap().to_path_buf()
-    };
     let output_folder = if root_dir.is_dir() {
         root_dir.to_path_buf()
     } else {
-        parent
+        root_dir.parent().unwrap().to_path_buf()
     };
 
     let response = session
@@ -174,6 +171,16 @@ struct TestHostHarness {
 
 impl TestHostHarness {
     async fn start(state: PluginState, config_json: serde_json::Value) -> Self {
+        Self::start_with_visibility(state, config_json, proto::MeshVisibility::Private)
+            .await
+            .expect("initialize plugin")
+    }
+
+    async fn start_with_visibility(
+        state: PluginState,
+        config_json: serde_json::Value,
+        visibility: proto::MeshVisibility,
+    ) -> Result<Self, String> {
         let (host_stream, plugin_stream) = tokio::io::duplex(256 * 1024);
         let plugin = build_bittorrent_plugin("bittorrent", state);
         let plugin_task = tokio::spawn(async move {
@@ -185,11 +192,15 @@ impl TestHostHarness {
             next_id: 1,
             plugin_task,
         };
-        harness.initialize(config_json).await;
-        harness
+        harness.initialize(config_json, visibility).await?;
+        Ok(harness)
     }
 
-    async fn initialize(&mut self, config_json: serde_json::Value) {
+    async fn initialize(
+        &mut self,
+        config_json: serde_json::Value,
+        visibility: proto::MeshVisibility,
+    ) -> Result<(), String> {
         let init_id = self.alloc_id();
         write_envelope(
             &mut self.stream,
@@ -202,7 +213,7 @@ impl TestHostHarness {
                         host_protocol_version: PROTOCOL_VERSION,
                         host_version: "0.81.0".into(),
                         settings_json: config_json.to_string(),
-                        mesh_visibility: proto::MeshVisibility::Private as i32,
+                        mesh_visibility: visibility as i32,
                         host_capabilities: vec![
                             mesh_llm_plugin::host_capabilities::MODEL_SOURCE.into(),
                         ],
@@ -225,8 +236,10 @@ impl TestHostHarness {
                 assert!(ms.supports_search);
                 assert!(ms.supports_range_read);
                 assert_eq!(ms.uri_schemes, vec!["bt".to_string(), "magnet".to_string()]);
+                Ok(())
             }
-            other => panic!("expected InitializeResponse, got {other:?}"),
+            Some(proto::envelope::Payload::ErrorResponse(err)) => Err(err.message),
+            other => panic!("expected InitializeResponse or ErrorResponse, got {other:?}"),
         }
     }
 
@@ -247,7 +260,10 @@ impl TestHostHarness {
         }
     }
 
-    async fn invoke_model_source(&mut self, request: &ModelSourceRequest) -> ModelSourceResponse {
+    async fn try_invoke_model_source(
+        &mut self,
+        request: &ModelSourceRequest,
+    ) -> Result<ModelSourceResponse, String> {
         let req_id = self.alloc_id();
         write_envelope(
             &mut self.stream,
@@ -271,15 +287,21 @@ impl TestHostHarness {
         let resp = self.read_response(req_id).await;
         match resp.payload {
             Some(proto::envelope::Payload::InvokeServiceResponse(out)) => {
-                assert!(
-                    !out.is_error,
-                    "unexpected model_source error: {}",
-                    out.output_json
-                );
-                serde_json::from_str(&out.output_json).expect("decode ModelSourceResponse")
+                if out.is_error {
+                    Err(out.output_json)
+                } else {
+                    Ok(serde_json::from_str(&out.output_json).expect("decode ModelSourceResponse"))
+                }
             }
+            Some(proto::envelope::Payload::ErrorResponse(err)) => Err(err.message),
             other => panic!("expected InvokeServiceResponse, got {other:?}"),
         }
+    }
+
+    async fn invoke_model_source(&mut self, request: &ModelSourceRequest) -> ModelSourceResponse {
+        self.try_invoke_model_source(request)
+            .await
+            .expect("unexpected model_source error")
     }
 
     async fn send_mesh_event(&mut self, event: proto::MeshEvent) {
@@ -312,7 +334,7 @@ impl TestHostHarness {
 
     async fn shutdown(self) {
         drop(self.stream);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.plugin_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.plugin_task).await;
     }
 }
 
@@ -336,6 +358,7 @@ async fn phase1_and_phase3_json_index_selective_fetch_and_piece_range_read() {
         "torrents": [
             {
                 "revision": TEST_COMMIT,
+                "branches": ["main"],
                 "infohash_v1": seeder.infohash_v1,
                 "torrent_url": "/demo.torrent",
                 "seeders": 3,
@@ -357,6 +380,7 @@ async fn phase1_and_phase3_json_index_selective_fetch_and_piece_range_read() {
         "disable_trackers": true,
         "pirateface_enabled": false,
         "gossip_enabled": true,
+        "allow_loopback_peers": true,
         "json_index_urls": [index_url],
         "stall_timeout_secs": 15
     });
@@ -364,7 +388,7 @@ async fn phase1_and_phase3_json_index_selective_fetch_and_piece_range_read() {
 
     assert_phase1_resolve_and_describe(&mut host, &seeder.infohash_v1, q4_bytes.len() as u64).await;
 
-    // 3. Selective Phase 1 fetch: request ONLY model-Q4_K_M.gguf (skip Q8_0).
+    // Selective Phase 1 fetch: request ONLY model-Q4_K_M.gguf (skip Q8_0).
     let staging = tmp.path().join("host-staging");
     std::fs::create_dir_all(&staging).unwrap();
     match host
@@ -395,7 +419,51 @@ async fn phase1_and_phase3_json_index_selective_fetch_and_piece_range_read() {
         other => panic!("unexpected Fetch response: {other:?}"),
     }
 
-    assert_phase3_range_reads(&mut host, &state, &q4_bytes).await;
+    // M5: Direct-URI `--file Q4_K_M` selector resolves to `model-Q4_K_M.gguf`
+    // using the gossiped/known direct peer!
+    state
+        .gossip
+        .record_peer_hint(
+            "seeder-peer",
+            GossipTorrentHint {
+                repo: None,
+                revision: None,
+                infohash_v1: seeder.infohash_v1.clone(),
+                infohash_v2: None,
+                files: Vec::new(),
+                trackers: Vec::new(),
+                bt_peer_addr: Some(seeder.addr.to_string()),
+                announced_at_unix_ms: 1,
+            },
+            true,
+        )
+        .unwrap();
+    let direct_staging = tmp.path().join("direct-quant-staging");
+    std::fs::create_dir_all(&direct_staging).unwrap();
+    match host
+        .invoke_model_source(&ModelSourceRequest::Fetch(ModelSourceFetchRequest {
+            fetch_id: Some("direct-quant-1".into()),
+            repo: None,
+            revision: None,
+            file: Some("Q4_K_M".into()),
+            direct_uri: Some(format!("bt://{}", seeder.infohash_v1)),
+            dest_dir: direct_staging.display().to_string(),
+            expected_sha256: None,
+            expected_files: Vec::new(),
+            timeout_ms: Some(15_000),
+        }))
+        .await
+    {
+        ModelSourceResponse::Fetch(res) => {
+            assert_eq!(res.files.len(), 1);
+            assert_eq!(res.files[0].relative_path, "model-Q4_K_M.gguf");
+            let fetched = direct_staging.join(&res.files[0].staged_path);
+            assert_eq!(std::fs::read(&fetched).unwrap(), q4_bytes);
+        }
+        other => panic!("unexpected direct-URI quant Fetch response: {other:?}"),
+    }
+
+    assert_phase3_range_reads(&mut host, &state, &seeder, &q4_bytes, tmp.path()).await;
 
     state.range_pool.shutdown().await;
     host.shutdown().await;
@@ -435,12 +503,14 @@ async fn assert_phase1_resolve_and_describe(
     {
         ModelSourceResponse::Availability(avail) => {
             assert!(avail.listed);
+            assert_eq!(avail.license_gate, None);
             assert_eq!(avail.content_id.as_deref(), Some(infohash_v1));
             assert_eq!(avail.size_bytes, Some(expected_len));
         }
         other => panic!("unexpected Availability response: {other:?}"),
     }
 
+    // H4: attested branch `main` returns Some(true), unattested branch returns None.
     match host
         .invoke_model_source(&ModelSourceRequest::Describe {
             repo: "org/demo".into(),
@@ -456,12 +526,28 @@ async fn assert_phase1_resolve_and_describe(
         }
         other => panic!("unexpected Describe response: {other:?}"),
     }
+
+    match host
+        .invoke_model_source(&ModelSourceRequest::Describe {
+            repo: "org/demo".into(),
+            revision: Some(TEST_COMMIT.into()),
+            branch: Some("unattested-branch".into()),
+        })
+        .await
+    {
+        ModelSourceResponse::Describe(desc) => {
+            assert_eq!(desc.branch_contains_commit, None);
+        }
+        other => panic!("unexpected Describe response: {other:?}"),
+    }
 }
 
 async fn assert_phase3_range_reads(
     host: &mut TestHostHarness,
     state: &PluginState,
+    seeder: &LoopbackSeeder,
     q4_bytes: &[u8],
+    tmp_root: &Path,
 ) {
     for (offset, length) in [(0u64, 1024u64), (70_000u64, 4096u64)] {
         match host
@@ -488,24 +574,84 @@ async fn assert_phase3_range_reads(
         }
     }
     assert_eq!(state.range_pool.open_count().await, 1);
+
+    // M3: concurrent cold range reads on the same torrent open exactly 1 session!
+    let fresh_pool = mesh_llm_bittorrent::range_reader::TorrentRangeReaderPool::new();
+    let cand = mesh_llm_bittorrent::types::TorrentCandidate {
+        source_index: "test".into(),
+        infohash_v1: Some(seeder.infohash_v1.clone()),
+        infohash_v2: None,
+        magnet: None,
+        torrent_url: None,
+        torrent_bytes: Some(seeder.torrent_bytes.clone()),
+        revision: Some(TEST_COMMIT.into()),
+        files: Vec::new(),
+        trackers: Vec::new(),
+        direct_peers: vec![seeder.addr],
+        seeders: Some(1),
+        attested_branches: Vec::new(),
+        trusted_manifest: true,
+    };
+    let mut range_opts =
+        mesh_llm_bittorrent::types::TorrentDownloadOptions::new(tmp_root.join("unused"));
+    range_opts.enable_dht = false;
+    range_opts.disable_trackers = true;
+    range_opts.stall_timeout = Duration::from_secs(15);
+    let (r1, r2, r3) = tokio::join!(
+        fresh_pool.read_range(&cand, "model-Q4_K_M.gguf", 0, 512, &range_opts),
+        fresh_pool.read_range(&cand, "model-Q4_K_M.gguf", 32_768, 512, &range_opts),
+        fresh_pool.read_range(&cand, "model-Q4_K_M.gguf", 96_000, 512, &range_opts),
+    );
+    assert_eq!(r1.unwrap().0, q4_bytes[..512]);
+    assert_eq!(r2.unwrap().0, q4_bytes[32_768..32_768 + 512]);
+    assert_eq!(r3.unwrap().0, q4_bytes[96_000..96_000 + 512]);
+    assert_eq!(fresh_pool.open_count().await, 1);
+
+    // M4: reads larger than MAX_RANGE_READ_BYTES (8 MiB) are rejected.
+    assert!(
+        fresh_pool
+            .read_range(
+                &cand,
+                "model-Q4_K_M.gguf",
+                0,
+                mesh_llm_bittorrent::range_reader::MAX_RANGE_READ_BYTES + 1,
+                &range_opts,
+            )
+            .await
+            .is_err()
+    );
+    fresh_pool.shutdown().await;
 }
 
 #[tokio::test]
-async fn phase2_mesh_gossip_swarming_peer_down_pruning_and_opt_in_seeding() {
+async fn phase2_hf_symlink_seeding_and_untrusted_gossip_trust_boundary() {
     let tmp = tempfile::tempdir().unwrap();
-    let model_file = tmp.path().join("cluster-model-Q4_K_M.gguf");
-    let model_bytes: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 3) % 253) as u8).collect();
-    std::fs::write(&model_file, &model_bytes).unwrap();
-    let model_sha = sha256_hex(&model_bytes);
 
-    // Peer A seeds the verified cached file using opt-in `mesh_seeding = "mesh"`.
+    // Real Hugging Face cache layout: snapshots/<commit>/<file> -> ../../blobs/<sha256>
+    let model_bytes: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 3) % 253) as u8).collect();
+    let model_sha = sha256_hex(&model_bytes);
+    let blobs_dir = tmp.path().join("hf-cache/blobs");
+    let snap_dir = tmp.path().join(format!("hf-cache/snapshots/{TEST_COMMIT}"));
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    let blob_path = blobs_dir.join(&model_sha);
+    std::fs::write(&blob_path, &model_bytes).unwrap();
+    let snapshot_link = snap_dir.join("cluster-model-Q4_K_M.gguf");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(format!("../../blobs/{model_sha}"), &snapshot_link).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(&blob_path, &snapshot_link).unwrap();
+
+    // H1 + H2: Seed from HF symlink layout; verify blobs/ has ZERO stray files created!
     let seeder_a = mesh_llm_bittorrent::seeding::MeshSeeder::new();
     let seed_cfg = BitTorrentPluginConfig {
         enable_dht: false,
         disable_trackers: true,
         pirateface_enabled: false,
         mesh_seeding: MeshSeedingMode::Mesh,
+        listen_addr: "127.0.0.1".into(),
         listen_port: 0,
+        allow_loopback_peers: true,
         ..Default::default()
     };
     let seeded_hint = seeder_a
@@ -514,16 +660,24 @@ async fn phase2_mesh_gossip_swarming_peer_down_pruning_and_opt_in_seeding() {
             Some("corp/cluster-model"),
             Some(TEST_COMMIT),
             "cluster-model-Q4_K_M.gguf",
-            &model_file,
+            &snapshot_link,
             Some(model_sha.clone()),
         )
         .await
-        .expect("seed cached file")
+        .expect("seed cached HF symlink file")
         .expect("mesh_seeding=mesh returns a GossipTorrentHint");
     assert!(seeded_hint.bt_peer_addr.is_some());
 
-    // Peer B runs with ZERO external indexes (no Pirate Face, no JSON index, no DHT, no trackers)
-    // and learns about Peer A purely via `mesh_channel("torrent-hints")`!
+    // Blobs directory must still contain ONLY the original sha256 blob!
+    let blob_entries: Vec<String> = std::fs::read_dir(&blobs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(blob_entries, vec![model_sha.clone()]);
+
+    // Peer B has `trust_mesh_gossip = false`: untrusted gossip CANNOT poison
+    // `describe` or unpinned repo `fetch` (C1), but CAN accelerate a fetch when
+    // the host pins both the commit and expected SHA-256!
     let state_b = PluginState::new();
     let cfg_b = serde_json::json!({
         "enable_dht": false,
@@ -531,45 +685,114 @@ async fn phase2_mesh_gossip_swarming_peer_down_pruning_and_opt_in_seeding() {
         "pirateface_enabled": false,
         "gossip_enabled": true,
         "trust_mesh_gossip": false,
+        "allow_loopback_peers": true,
         "stall_timeout_secs": 15
     });
     let mut host_b = TestHostHarness::start(state_b.clone(), cfg_b).await;
 
-    host_b
-        .send_mesh_event(proto::MeshEvent {
-            kind: proto::mesh_event::Kind::PeerUp as i32,
-            peer: Some(proto::MeshPeer {
-                peer_id: "peer-a".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await;
-    let announce = TorrentHintMessage::Announce {
-        hint: seeded_hint.clone(),
-    };
-    host_b
-        .send_channel_message(proto::ChannelMessage {
-            channel: TORRENT_HINTS_CHANNEL.into(),
-            source_peer_id: "peer-a".into(),
-            content_type: "application/json".into(),
-            body: serde_json::to_vec(&announce).unwrap(),
-            message_kind: "announce".into(),
-            ..Default::default()
-        })
-        .await;
+    send_peer_announcement(&mut host_b, &state_b, "peer-a", seeded_hint.clone()).await;
 
-    // Wait briefly for the async channel message to land in Peer B's gossip store.
-    for _ in 0..40 {
-        if state_b.gossip.snapshot().total_hints > 0 {
-            break;
+    // C1: `describe` MUST reject untrusted gossip!
+    assert!(
+        host_b
+            .try_invoke_model_source(&ModelSourceRequest::Describe {
+                repo: "corp/cluster-model".into(),
+                revision: Some(TEST_COMMIT.into()),
+                branch: Some("main".into()),
+            })
+            .await
+            .is_err()
+    );
+
+    // C1: `fetch` WITHOUT host-pinned expected_sha256 MUST fail closed!
+    let unpinned_staging = tmp.path().join("unpinned-staging");
+    std::fs::create_dir_all(&unpinned_staging).unwrap();
+    assert!(
+        host_b
+            .try_invoke_model_source(&ModelSourceRequest::Fetch(ModelSourceFetchRequest {
+                fetch_id: Some("poison-attempt".into()),
+                repo: Some("corp/cluster-model".into()),
+                revision: Some(TEST_COMMIT.into()),
+                file: Some("cluster-model-Q4_K_M.gguf".into()),
+                direct_uri: None,
+                dest_dir: unpinned_staging.display().to_string(),
+                expected_sha256: None,
+                expected_files: Vec::new(),
+                timeout_ms: Some(15_000),
+            }))
+            .await
+            .is_err()
+    );
+
+    // C1: `fetch` WITH host-pinned commit + expected_sha256 uses gossip purely
+    // as transport acceleration and returns the host-verified bytes!
+    assert_pinned_gossip_fetch_and_guards(
+        &mut host_b,
+        &state_b,
+        tmp.path(),
+        &snapshot_link,
+        &model_sha,
+        &model_bytes,
+    )
+    .await;
+
+    host_b.shutdown().await;
+    seeder_a.shutdown().await;
+}
+
+async fn assert_pinned_gossip_fetch_and_guards(
+    host_b: &mut TestHostHarness,
+    state_b: &PluginState,
+    tmp_root: &Path,
+    snapshot_link: &Path,
+    model_sha: &str,
+    model_bytes: &[u8],
+) {
+    let pinned_staging = tmp_root.join("peer-b-staging");
+    std::fs::create_dir_all(&pinned_staging).unwrap();
+    match host_b
+        .invoke_model_source(&ModelSourceRequest::Fetch(ModelSourceFetchRequest {
+            fetch_id: Some("cluster-fetch-1".into()),
+            repo: Some("corp/cluster-model".into()),
+            revision: Some(TEST_COMMIT.into()),
+            file: Some("cluster-model-Q4_K_M.gguf".into()),
+            direct_uri: None,
+            dest_dir: pinned_staging.display().to_string(),
+            expected_sha256: Some(model_sha.to_string()),
+            expected_files: vec![ModelSourceExpectedFile {
+                path: "cluster-model-Q4_K_M.gguf".into(),
+                expected_sha256: Some(model_sha.to_string()),
+                size_bytes: Some(model_bytes.len() as u64),
+            }],
+            timeout_ms: Some(15_000),
+        }))
+        .await
+    {
+        ModelSourceResponse::Fetch(res) => {
+            assert_eq!(res.files.len(), 1);
+            assert_eq!(res.files[0].sha256.as_deref(), Some(model_sha));
+            let fetched = pinned_staging.join(&res.files[0].staged_path);
+            assert_eq!(std::fs::read(&fetched).unwrap(), model_bytes);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        other => panic!("unexpected Fetch response: {other:?}"),
     }
-    assert_eq!(state_b.gossip.snapshot().total_hints, 1);
 
-    assert_gossip_search_describe_and_fetch(&mut host_b, tmp.path(), &model_sha, &model_bytes)
+    // M2: `notify_cached` with a mismatched SHA-256 must NOT record/broadcast a stale hint!
+    let before_local = state_b.gossip.snapshot().local_hints;
+    let _ = host_b
+        .invoke_model_source(&ModelSourceRequest::NotifyCached {
+            repo: Some("corp/cluster-model".into()),
+            revision: Some(TEST_COMMIT.into()),
+            direct_uri: None,
+            files: vec![ModelSourceCachedFile {
+                relative_path: "cluster-model-Q4_K_M.gguf".into(),
+                cached_path: snapshot_link.display().to_string(),
+                sha256: Some("f".repeat(64)),
+                size_bytes: Some(model_bytes.len() as u64),
+            }],
+        })
         .await;
+    assert_eq!(state_b.gossip.snapshot().local_hints, before_local);
 
     // PeerDown prunes Peer A's hints cleanly.
     host_b
@@ -586,12 +809,12 @@ async fn phase2_mesh_gossip_swarming_peer_down_pruning_and_opt_in_seeding() {
         if state_b.gossip.snapshot().total_hints == 0 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(state_b.gossip.snapshot().total_hints, 0);
 
-    // Verify invalid gossip hints (path traversal, bad infohash) are rejected.
-    let bad_hint = GossipTorrentHint {
+    // H5: Unsafe link-local IMDS `bt_peer_addr` and path traversal are rejected.
+    let bad_path_hint = GossipTorrentHint {
         repo: Some("evil/repo".into()),
         revision: None,
         infohash_v1: "a".repeat(40),
@@ -609,79 +832,246 @@ async fn phase2_mesh_gossip_swarming_peer_down_pruning_and_opt_in_seeding() {
     assert!(
         state_b
             .gossip
-            .record_peer_hint("evil-peer", bad_hint)
+            .record_peer_hint("evil-peer", bad_path_hint, true)
             .is_err()
     );
 
-    host_b.shutdown().await;
-    seeder_a.shutdown().await;
+    let ssrf_hint = GossipTorrentHint {
+        repo: Some("evil/ssrf".into()),
+        revision: None,
+        infohash_v1: "b".repeat(40),
+        infohash_v2: None,
+        files: Vec::new(),
+        trackers: vec!["http://169.254.169.254/announce".into()],
+        bt_peer_addr: Some("169.254.169.254:6881".into()),
+        announced_at_unix_ms: 1,
+    };
+    assert!(
+        state_b
+            .gossip
+            .record_peer_hint("evil-peer", ssrf_hint, false)
+            .is_err()
+    );
 }
 
-async fn assert_gossip_search_describe_and_fetch(
-    host_b: &mut TestHostHarness,
-    tmp_root: &Path,
-    model_sha: &str,
-    model_bytes: &[u8],
+async fn send_peer_announcement(
+    host: &mut TestHostHarness,
+    state: &PluginState,
+    peer_id: &str,
+    hint: GossipTorrentHint,
 ) {
-    match host_b
-        .invoke_model_source(&ModelSourceRequest::Search {
-            query: "cluster-model".into(),
-            limit: 5,
-        })
-        .await
-    {
-        ModelSourceResponse::Search(results) => {
-            assert_eq!(results.hits.len(), 1);
-            assert_eq!(
-                results.hits[0].model_ref,
-                "corp/cluster-model/cluster-model-Q4_K_M.gguf"
-            );
+    host.send_mesh_event(proto::MeshEvent {
+        kind: proto::mesh_event::Kind::PeerUp as i32,
+        peer: Some(proto::MeshPeer {
+            peer_id: peer_id.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    let announce = TorrentHintMessage::Announce { hint };
+    host.send_channel_message(proto::ChannelMessage {
+        channel: TORRENT_HINTS_CHANNEL.into(),
+        source_peer_id: peer_id.into(),
+        content_type: "application/json".into(),
+        body: serde_json::to_vec(&announce).unwrap(),
+        message_kind: "announce".into(),
+        ..Default::default()
+    })
+    .await;
+    for _ in 0..40 {
+        if state.gossip.snapshot().total_hints > 0 {
+            break;
         }
-        other => panic!("unexpected Search response: {other:?}"),
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert_eq!(state.gossip.snapshot().total_hints, 1);
+}
 
-    // Untrusted gossip (`trust_mesh_gossip = false`) NEVER vouches for branch membership!
-    match host_b
-        .invoke_model_source(&ModelSourceRequest::Describe {
-            repo: "corp/cluster-model".into(),
-            revision: Some(TEST_COMMIT.into()),
-            branch: Some("main".into()),
-        })
-        .await
-    {
-        ModelSourceResponse::Describe(desc) => {
-            assert_eq!(desc.branch_contains_commit, None);
-            assert_eq!(desc.files.len(), 1);
+#[tokio::test]
+async fn security_config_guards_and_cancel_in_flight() {
+    // C1: `trust_mesh_gossip = true` MUST be rejected on public meshes!
+    let pub_err = TestHostHarness::start_with_visibility(
+        PluginState::new(),
+        serde_json::json!({ "trust_mesh_gossip": true }),
+        proto::MeshVisibility::Public,
+    )
+    .await
+    .err()
+    .expect("public mesh must reject trust_mesh_gossip = true");
+    assert!(pub_err.contains("public meshes"));
+
+    // Low: unknown config keys MUST be rejected!
+    assert!(
+        BitTorrentPluginConfig::from_json(&serde_json::json!({ "not_a_real_setting": 1 })).is_err()
+    );
+
+    // M8: non-loopback plain http:// index URLs MUST be rejected!
+    assert!(
+        BitTorrentPluginConfig::from_json(&serde_json::json!({
+            "json_index_urls": ["http://mirror.example.com"]
+        }))
+        .is_err()
+    );
+
+    // M8: default config disables third-party Pirate Face index!
+    let defaults = BitTorrentPluginConfig::default();
+    assert!(!defaults.pirateface_enabled);
+    assert!(!defaults.trust_mesh_gossip);
+    assert!(!defaults.allow_loopback_peers);
+
+    // M1: cancelling an in-flight download during metadata resolution terminates promptly!
+    let silent_peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent_peer.local_addr().unwrap();
+    let silent_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = silent_peer.accept().await {
+            held.push(sock);
         }
-        other => panic!("unexpected Describe response: {other:?}"),
-    }
+    });
 
-    // Peer B downloads directly from Peer A's gossiped `bt_peer_addr` with ZERO DHT/trackers!
-    let staging_b = tmp_root.join("peer-b-staging");
-    std::fs::create_dir_all(&staging_b).unwrap();
-    match host_b
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join("cancel-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let state = PluginState::new();
+    let cfg = serde_json::json!({
+        "enable_dht": false,
+        "disable_trackers": true,
+        "pirateface_enabled": false,
+        "allow_loopback_peers": true,
+        "stall_timeout_secs": 30
+    });
+    let mut host = TestHostHarness::start(state.clone(), cfg).await;
+    state
+        .gossip
+        .record_peer_hint(
+            "silent-peer",
+            GossipTorrentHint {
+                repo: None,
+                revision: None,
+                infohash_v1: "c".repeat(40),
+                infohash_v2: None,
+                files: Vec::new(),
+                trackers: Vec::new(),
+                bt_peer_addr: Some(silent_addr.to_string()),
+                announced_at_unix_ms: 1,
+            },
+            true,
+        )
+        .unwrap();
+
+    let cancel_state = state.clone();
+    let cancel_task = tokio::spawn(async move {
+        for _ in 0..80 {
+            if cancel_state.cancel_fetch("cancel-me-1").await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    });
+
+    let started = std::time::Instant::now();
+    let err = host
+        .try_invoke_model_source(&ModelSourceRequest::Fetch(ModelSourceFetchRequest {
+            fetch_id: Some("cancel-me-1".into()),
+            repo: None,
+            revision: None,
+            file: None,
+            direct_uri: Some(format!("bt://{}", "c".repeat(40))),
+            dest_dir: staging.display().to_string(),
+            expected_sha256: None,
+            expected_files: Vec::new(),
+            timeout_ms: Some(30_000),
+        }))
+        .await
+        .expect_err("cancelled fetch must fail");
+    assert!(cancel_task.await.unwrap(), "cancel token must have fired");
+    assert!(
+        err.to_ascii_lowercase().contains("cancel"),
+        "expected cancellation error, got: {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancellation took too long: {:?}",
+        started.elapsed()
+    );
+
+    host.shutdown().await;
+    silent_task.abort();
+}
+
+#[tokio::test]
+async fn bare_magnet_selects_all_split_gguf_shards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed_dir = tmp.path().join("split-model");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+
+    let shard1: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 199) as u8).collect();
+    let shard2: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 5) % 199) as u8).collect();
+    std::fs::write(seed_dir.join("demo-Q4_K_M-00001-of-00002.gguf"), &shard1).unwrap();
+    std::fs::write(seed_dir.join("demo-Q4_K_M-00002-of-00002.gguf"), &shard2).unwrap();
+    std::fs::write(seed_dir.join("README.md"), b"readme").unwrap();
+
+    let seeder = start_loopback_seeder(&seed_dir, "split-model").await;
+
+    let state = PluginState::new();
+    let cfg = serde_json::json!({
+        "enable_dht": false,
+        "disable_trackers": true,
+        "pirateface_enabled": false,
+        "allow_loopback_peers": true,
+        "stall_timeout_secs": 15
+    });
+    let mut host = TestHostHarness::start(state.clone(), cfg).await;
+    state
+        .gossip
+        .record_peer_hint(
+            "split-seeder",
+            GossipTorrentHint {
+                repo: None,
+                revision: None,
+                infohash_v1: seeder.infohash_v1.clone(),
+                infohash_v2: None,
+                files: Vec::new(),
+                trackers: Vec::new(),
+                bt_peer_addr: Some(seeder.addr.to_string()),
+                announced_at_unix_ms: 1,
+            },
+            true,
+        )
+        .unwrap();
+
+    let staging = tmp.path().join("split-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    match host
         .invoke_model_source(&ModelSourceRequest::Fetch(ModelSourceFetchRequest {
-            fetch_id: Some("cluster-fetch-1".into()),
-            repo: Some("corp/cluster-model".into()),
-            revision: Some(TEST_COMMIT.into()),
-            file: Some("cluster-model-Q4_K_M.gguf".into()),
-            direct_uri: None,
-            dest_dir: staging_b.display().to_string(),
-            expected_sha256: Some(model_sha.to_string()),
-            expected_files: vec![ModelSourceExpectedFile {
-                path: "cluster-model-Q4_K_M.gguf".into(),
-                expected_sha256: Some(model_sha.to_string()),
-                size_bytes: Some(model_bytes.len() as u64),
-            }],
+            fetch_id: Some("split-bare-magnet".into()),
+            repo: None,
+            revision: None,
+            file: None,
+            direct_uri: Some(format!("bt://{}", seeder.infohash_v1)),
+            dest_dir: staging.display().to_string(),
+            expected_sha256: None,
+            expected_files: Vec::new(),
             timeout_ms: Some(15_000),
         }))
         .await
     {
         ModelSourceResponse::Fetch(res) => {
-            assert_eq!(res.files.len(), 1);
-            let fetched = staging_b.join(&res.files[0].staged_path);
-            assert_eq!(std::fs::read(&fetched).unwrap(), model_bytes);
+            let mut paths: Vec<&str> = res.files.iter().map(|f| f.relative_path.as_str()).collect();
+            paths.sort();
+            assert_eq!(
+                paths,
+                vec![
+                    "demo-Q4_K_M-00001-of-00002.gguf",
+                    "demo-Q4_K_M-00002-of-00002.gguf",
+                ]
+            );
         }
-        other => panic!("unexpected Fetch response: {other:?}"),
+        other => panic!("unexpected split Fetch response: {other:?}"),
     }
+
+    host.shutdown().await;
+    seeder.session.stop().await;
 }

@@ -62,6 +62,9 @@ pub struct TorrentCandidate {
     pub direct_peers: Vec<SocketAddr>,
     /// Reported seeder count, when known.
     pub seeders: Option<u32>,
+    /// Branches explicitly attested by an authoritative index as containing `revision`.
+    #[serde(default)]
+    pub attested_branches: Vec<String>,
     /// Whether every file in `files` carries a valid SHA-256 digest attested by the index.
     pub trusted_manifest: bool,
 }
@@ -150,6 +153,8 @@ pub struct TorrentDownloadOptions {
     pub on_progress: Option<ProgressCallback>,
     /// Optional cooperative cancellation token triggered by `model_source.v1` `cancel`.
     pub cancel_token: Option<CancellationToken>,
+    /// Optional overall wall-clock deadline enforced across all download phases.
+    pub total_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for TorrentDownloadOptions {
@@ -182,6 +187,7 @@ impl TorrentDownloadOptions {
             initial_peers: Vec::new(),
             on_progress: None,
             cancel_token: None,
+            total_timeout: None,
         }
     }
 }

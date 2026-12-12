@@ -88,6 +88,7 @@ impl TorrentRef {
             trackers: self.trackers,
             direct_peers: Vec::new(),
             seeders: None,
+            attested_branches: Vec::new(),
             trusted_manifest: false,
         }
     }
@@ -127,7 +128,7 @@ pub fn safe_relative_path(path: &str) -> Result<PathBuf> {
     let check_normal = |component: Component<'_>| match component {
         Component::Normal(seg) => {
             let text = seg.to_string_lossy();
-            !text.is_empty() && !text.contains(':')
+            !text.is_empty() && !text.contains(':') && !text.chars().any(|c| c.is_control())
         }
         _ => false,
     };
@@ -271,9 +272,25 @@ pub fn parse_magnet_uri(input: &str) -> Result<TorrentRef> {
         match key.as_ref() {
             "xt" => {
                 if let Some(v1) = value.strip_prefix("urn:btih:") {
-                    infohash_v1 = Some(parse_infohash_v1(v1)?);
+                    let parsed_v1 = parse_infohash_v1(v1)?;
+                    if let Some(existing) = infohash_v1.as_deref() {
+                        anyhow::ensure!(
+                            existing == parsed_v1,
+                            "magnet URI contains conflicting xt=urn:btih infohashes"
+                        );
+                    } else {
+                        infohash_v1 = Some(parsed_v1);
+                    }
                 } else if let Some(v2) = value.strip_prefix("urn:btmh:1220") {
-                    infohash_v2 = Some(parse_infohash_v2(v2)?);
+                    let parsed_v2 = parse_infohash_v2(v2)?;
+                    if let Some(existing) = infohash_v2.as_deref() {
+                        anyhow::ensure!(
+                            existing == parsed_v2,
+                            "magnet URI contains conflicting xt=urn:btmh infohashes"
+                        );
+                    } else {
+                        infohash_v2 = Some(parsed_v2);
+                    }
                 }
             }
             "dn" if !value.trim().is_empty() => {
@@ -303,6 +320,83 @@ pub fn parse_magnet_uri(input: &str) -> Result<TorrentRef> {
         display_name,
         trackers,
     })
+}
+
+/// Validate whether a peer socket address is safe to dial from an untrusted
+/// hint or index: rejects port 0, unspecified (`0.0.0.0`, `::`), multicast,
+/// link-local (`169.254.0.0/16`, `fe80::/10`), and loopback unless explicitly
+/// allowed (`allow_loopback`, used for local/test clusters).
+pub fn is_safe_peer_addr(addr: std::net::SocketAddr, allow_loopback: bool) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()
+                || v4.is_documentation()
+            {
+                return false;
+            }
+            if v4.is_loopback() {
+                return allow_loopback;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                return false;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_safe_peer_addr(
+                    std::net::SocketAddr::new(std::net::IpAddr::V4(mapped), addr.port()),
+                    allow_loopback,
+                );
+            }
+            if v6.is_loopback() {
+                return allow_loopback;
+            }
+            true
+        }
+    }
+}
+
+/// Validate a tracker URL from an index: requires http/https/udp with a valid
+/// host, and rejects loopback/link-local/unspecified literal IPs unless
+/// `allow_loopback` is true.
+pub fn is_safe_tracker_url(raw: &str, allow_loopback: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "udp") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            is_safe_peer_addr(std::net::SocketAddr::new(v4.into(), 80), allow_loopback)
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            is_safe_peer_addr(std::net::SocketAddr::new(v6.into(), 80), allow_loopback)
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            if !allow_loopback
+                && (lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower == "metadata.google.internal")
+            {
+                return false;
+            }
+            !lower.is_empty()
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]

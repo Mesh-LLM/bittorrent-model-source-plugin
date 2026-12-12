@@ -13,38 +13,53 @@ dependencies completely outside MeshLLM core.
   - Selective file downloads (`only_files`) so multi-quant 200+ GiB repo
     torrents fetch only the requested quant and required sidecars
   - Direct URI support (`bt://<infohash>/<path>` and `magnet:?...`) with
-    `resolve` and automatic primary GGUF selection on bare magnets
-  - Pluggable `TorrentIndex` chain:
+    `resolve`, quant selectors (`--file Q4_K_M`), and automatic primary GGUF
+    + split-shard selection on bare magnets
+  - Pluggable `TorrentIndex` chain (queried concurrently):
     - `gossip` — mesh-native peer-advertised swarm hints
     - `json_index` — open static-hostable JSON schema for any competitor or
       self-hosted mirror (`GET {base_url}/v1/repos/{owner}/{repo}.json`)
-    - `pirateface` — optional reference adapter for `pirateface.co`
-  - Direct `.torrent` HTTP fetch (same-origin checked, 32 MiB cap) to avoid
-    slow BEP-9 magnet metadata stalls, configurable stall timeout, BEP-19
-    web-seed stripping, and live cooperative `cancel(fetch_id)`
+    - `pirateface` — optional opt-in adapter for `pirateface.co`
+  - Direct `.torrent` HTTP fetch (same-origin checked, redirects disabled,
+    32 MiB cap) to avoid slow BEP-9 magnet metadata stalls, configurable stall
+    and total timeouts, automatic BEP-19 web-seed stripping, and cooperative
+    `cancel(fetch_id)` across every download phase
 - **Phase 2 — Mesh Gossip & Opt-In Cluster Swarming**
   - Exchanges validated `GossipTorrentHint` messages over
     `mesh_channel("torrent-hints")` with automatic `peer_up` sync and
     `peer_down` pruning
-  - Pools direct peer socket addresses (`bt_peer_addr`) into `initial_peers`
-    for zero-DHT LAN/cluster rollouts
+  - Pools safe direct peer socket addresses (`bt_peer_addr`) into
+    `initial_peers` for zero-DHT LAN/cluster rollouts
   - Opt-in `mesh_seeding = "mesh"` (disabled by default) seeds verified cached
-    files directly to mesh peers over BitTorrent
+    files from a private hardlinked view (never writing into the Hugging Face
+    `blobs/` cache) and waits for 100% piece verification before announcing
 - **Phase 3 — Piece-Selective Byte-Range Reads (`read_range`)**
   - Serves sparse `[offset, offset + length)` reads via `librqbit`'s
-    `ManagedTorrent::stream` (`AsyncSeek` + `AsyncRead`) backed by a bounded
-    2-slot LRU session pool (10-minute idle TTL), downloading only the
-    overlapping pieces (ready for Skippy sparse audit integration with zero
-    Skippy changes required)
+    `ManagedTorrent::stream` (`AsyncSeek` + `AsyncRead`) on torrents added
+    with `only_files: Some(vec![])` (zero background whole-file downloads),
+    backed by a bounded 2-slot LRU session pool (10-minute idle TTL, 8 MiB
+    per-read cap) and `(repo, revision)` candidate cache
 - **Observability & Control**
   - Publishes live status snapshots to `GET /api/status` via `plugin_status.v1`
   - Exposes `mesh-llm plugins call bittorrent status | hints | cancel`
+
+## Installation
+
+Build and package locally (requires Rust 1.88+ and `just`):
+
+```sh
+just package
+mesh-llm plugins install dist/bittorrent-v0.1.0-<target>.tar.gz
+```
+
+Or build from source and point `[[plugin]].command` at `target/release/bittorrent`.
 
 ## Configuration (`~/.mesh-llm/config.toml`)
 
 BitTorrent is strictly **opt-in**: install the plugin and add `"bittorrent"` to
 `[downloads].sources` (or per-model `[[models]].download_sources`, or
-`--download-source bittorrent`).
+`--download-source bittorrent`). Third-party HTTP indexes (`pirateface_enabled`)
+also default to `false` so no repository names leave the node until you opt in.
 
 ```toml
 [downloads]
@@ -58,10 +73,10 @@ sources = ["huggingface", "bittorrent"]
 name = "bittorrent"
 command = "/path/to/bittorrent"
 
-[plugin.config]
+[plugin.settings]
 enable_dht = true
-allow_web_seeds = true
 disable_trackers = false
+enable_lsd = false
 max_upload_bytes_per_sec = 0
 stall_timeout_secs = 30
 
@@ -69,14 +84,36 @@ stall_timeout_secs = 30
 gossip_enabled = true
 trust_mesh_gossip = false
 mesh_seeding = "disabled"
+listen_addr = "0.0.0.0"
 listen_port = 0
 # announce_addr = "10.0.0.12:6881"
 
-# Pluggable indexes (Pirate Face optional; add any open-JSON mirrors)
-pirateface_enabled = true
+# Pluggable indexes (HTTPS required for non-loopback URLs)
+pirateface_enabled = false
 pirateface_url = "https://pirateface.co"
 json_index_urls = []
 ```
+
+## Trust Model & Security
+
+- **Digest & revision provenance:** Untrusted mesh gossip (`trust_mesh_gossip = false`)
+  never supplies SHA-256 digests or commit revisions for `describe` or repo
+  `fetch`. Gossip peers can only accelerate transport (`direct_peers`) for
+  swarms already pinned by a trusted HTTPS index or by host-supplied
+  `expected_files[].expected_sha256`.
+- **Private-mesh-only trusted gossip:** Setting `trust_mesh_gossip = true` is
+  rejected at initialization on public meshes (`MeshVisibility::Public`).
+- **Branch membership:** `describe` returns `branch_contains_commit = Some(true)`
+  only when a non-gossip index explicitly attests that branch in its `branches`
+  list for the requested commit SHA.
+- **No default third-party index:** `pirateface_enabled` defaults to `false`.
+  All non-loopback index URLs must use `https://`, redirects are disabled, and
+  unsafe peer/tracker addresses (loopback, link-local/IMDS `169.254.169.254`,
+  multicast, unspecified) are rejected.
+- **Mesh seeding exposure:** When `mesh_seeding = "mesh"` is enabled, the
+  seeder listens on `listen_addr:listen_port` and serves pieces to any peer
+  that knows a seeded torrent's infohash. Set `announce_addr` explicitly for
+  cross-host seeding and firewall the port to your private mesh or LAN.
 
 ## Usage
 
@@ -99,6 +136,6 @@ mesh-llm plugins call bittorrent hints
 ```sh
 just check     # cargo fmt --check, cargo check, cargo clippy -D warnings
 just test      # offline loopback BitTorrent + mock index + gossip + range tests
-just package   # release binary and installable plugin archive in dist/
+just package   # release binary and reproducible plugin archive in dist/
 just ci        # check + test + package
 ```

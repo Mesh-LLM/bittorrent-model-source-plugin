@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
     ManagedTorrent, Session, SessionOptions, TorrentStatsState,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::index::http::{build_index_http_client, read_bounded_response};
 use crate::reference::{
@@ -20,6 +23,9 @@ use crate::types::{
     MAX_TORRENT_METAINFO_BYTES, TorrentCandidate, TorrentDownloadOptions, TorrentDownloadProgress,
     TorrentDownloadResult, TorrentFileEntry,
 };
+
+/// Timeout for fetching an HTTP `.torrent` metainfo file.
+const TORRENT_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// RAII guard that removes a temporary staging directory on Drop unless disarmed.
 struct StagingDirGuard {
@@ -48,12 +54,17 @@ impl Drop for StagingDirGuard {
 struct PreparedDownload {
     torrent_bytes: Vec<u8>,
     only_files: Option<Vec<usize>>,
+    /// Maps a selected torrent file index to the exact relative path requested by
+    /// the caller (for repo fetches where the torrent stores a case variant or
+    /// subdir prefix). Direct-URI selectors keep the torrent's own relative path.
+    reported_paths: HashMap<usize, PathBuf>,
     seen_peers: Vec<SocketAddr>,
 }
 
 /// Download the selected files of `candidate` into a fresh staging directory under
 /// `options.staging_root`, verify torrent metadata safety, report progress, enforce
-/// bounded metadata & stall timeouts, and shut down cleanly on completion or error.
+/// bounded metadata, stall, and total timeouts, observe `options.cancel_token`
+/// across every phase, and shut down cleanly on completion or error.
 ///
 /// Any failure, timeout, or cancellation automatically deletes the staging directory.
 pub async fn download_torrent_files(
@@ -61,11 +72,26 @@ pub async fn download_torrent_files(
     options: &TorrentDownloadOptions,
 ) -> Result<TorrentDownloadResult> {
     let started = Instant::now();
-    // Fail fast for `.torrent` candidates (fetch metainfo, validate file safety, and
-    // resolve selected file indices) before creating a staging directory or opening
-    // BitTorrent sockets / DHT bootstrap.
-    let preloaded = match load_torrent_bytes(candidate).await? {
+    let deadline = options
+        .total_timeout
+        .filter(|d| !d.is_zero())
+        .map(|d| started + d);
+    let cancel_token = options.cancel_token.as_ref();
+
+    // Fail fast for `.torrent` candidates (fetch metainfo, verify v1 infohash,
+    // validate file safety, and resolve selected file indices) before creating a
+    // staging directory or opening BitTorrent sockets / DHT bootstrap.
+    let preloaded = match run_cancellable(
+        load_torrent_bytes(candidate),
+        cancel_token,
+        deadline,
+        Some(TORRENT_HTTP_TIMEOUT),
+        "loading .torrent metainfo",
+    )
+    .await?
+    {
         Some(torrent_bytes) => Some(prepare_from_torrent_bytes(
+            candidate,
             torrent_bytes,
             Vec::new(),
             options,
@@ -73,10 +99,18 @@ pub async fn download_torrent_files(
         None => None,
     };
 
+    check_cancelled_or_expired(cancel_token, deadline, "creating staging directory")?;
     let staging_dir = prepare_staging_dir(&options.staging_root, candidate)?;
     let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
 
-    let session = create_download_session(&staging_dir, options).await?;
+    let session = run_cancellable(
+        create_download_session(&staging_dir, options),
+        cancel_token,
+        deadline,
+        Some(effective_metadata_timeout(options)),
+        "initializing BitTorrent session",
+    )
+    .await?;
     let outcome = execute_download(
         &session,
         candidate,
@@ -84,6 +118,7 @@ pub async fn download_torrent_files(
         preloaded,
         &staging_dir,
         started,
+        deadline,
     )
     .await;
     session.stop().await;
@@ -100,45 +135,107 @@ async fn execute_download(
     preloaded: Option<PreparedDownload>,
     staging_dir: &Path,
     started: Instant,
+    deadline: Option<Instant>,
 ) -> Result<TorrentDownloadResult> {
+    let cancel_token = options.cancel_token.as_ref();
     let prepared = match preloaded {
         Some(prepared) => prepared,
         None => {
             let (torrent_bytes, seen_peers) =
-                resolve_magnet_metadata(session, candidate, options).await?;
-            prepare_from_torrent_bytes(torrent_bytes, seen_peers, options)?
+                resolve_magnet_metadata(session, candidate, options, deadline).await?;
+            prepare_from_torrent_bytes(candidate, torrent_bytes, seen_peers, options)?
         }
     };
     let add_opts = build_download_add_options(candidate, options, &prepared, staging_dir);
     let timeout = effective_metadata_timeout(options);
-    let response = tokio::time::timeout(
-        timeout,
-        session.add_torrent(
-            AddTorrent::from_bytes(prepared.torrent_bytes),
-            Some(add_opts),
-        ),
+    let response = run_cancellable(
+        async {
+            session
+                .add_torrent(
+                    AddTorrent::from_bytes(prepared.torrent_bytes),
+                    Some(add_opts),
+                )
+                .await
+                .context("add torrent to librqbit session")
+        },
+        cancel_token,
+        deadline,
+        Some(timeout),
+        "adding torrent to BitTorrent session",
     )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "timed out after {}s adding torrent to BitTorrent session",
-            timeout.as_secs()
-        )
-    })?
-    .context("add torrent to librqbit session")?;
+    .await?;
 
     let handle = response
         .into_handle()
         .context("librqbit session did not return a managed torrent handle")?;
 
-    wait_with_progress_and_stall_check(&handle, options).await?;
+    wait_with_progress_and_stall_check(&handle, options, deadline).await?;
     collect_downloaded_files(
         &handle,
         candidate,
         prepared.only_files.as_deref(),
+        &prepared.reported_paths,
         staging_dir,
         started.elapsed(),
     )
+}
+
+fn check_cancelled_or_expired(
+    cancel_token: Option<&CancellationToken>,
+    deadline: Option<Instant>,
+    phase_label: &str,
+) -> Result<()> {
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        bail!("BitTorrent download cancelled while {phase_label}");
+    }
+    if let Some(limit) = deadline
+        && Instant::now() >= limit
+    {
+        bail!("BitTorrent download exceeded total timeout while {phase_label}");
+    }
+    Ok(())
+}
+
+async fn run_cancellable<T, F>(
+    fut: F,
+    cancel_token: Option<&CancellationToken>,
+    deadline: Option<Instant>,
+    phase_timeout: Option<Duration>,
+    phase_label: &str,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    check_cancelled_or_expired(cancel_token, deadline, phase_label)?;
+    let remaining_total = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    let effective_timeout = match (phase_timeout, remaining_total) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    tokio::select! {
+        biased;
+        _ = async {
+            match cancel_token {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            bail!("BitTorrent download cancelled while {phase_label}");
+        }
+        _ = async {
+            match effective_timeout {
+                Some(timeout) => tokio::time::sleep(timeout).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            let secs = effective_timeout.map(|d| d.as_secs()).unwrap_or(0);
+            bail!("timed out after {secs}s while {phase_label}");
+        }
+        result = fut => result,
+    }
 }
 
 async fn create_download_session(
@@ -169,16 +266,36 @@ async fn create_download_session(
 }
 
 fn prepare_from_torrent_bytes(
+    candidate: &TorrentCandidate,
     torrent_bytes: Vec<u8>,
     seen_peers: Vec<SocketAddr>,
     options: &TorrentDownloadOptions,
 ) -> Result<PreparedDownload> {
-    let discovered_files = parse_validated_file_entries(&torrent_bytes)?;
-    let selected_paths = choose_target_paths(&discovered_files, options)?;
-    let only_files = match_selected_file_indices(&discovered_files, &selected_paths)?;
+    let (actual_v1, discovered_files) = parse_validated_torrent_info(&torrent_bytes)?;
+    if let Some(expected_v1) = candidate.infohash_v1.as_deref() {
+        anyhow::ensure!(
+            actual_v1.eq_ignore_ascii_case(expected_v1),
+            "torrent metainfo infohash {actual_v1} does not match expected {expected_v1}"
+        );
+    }
+
+    let (only_files, reported_paths) = if !options.target_files.is_empty() {
+        let (indices, overrides) =
+            match_selected_file_indices_with_paths(&discovered_files, &options.target_files)?;
+        (Some(indices), overrides)
+    } else if let Some(selector) = options.file_selector.as_ref() {
+        let selected_paths = selector(&discovered_files)?;
+        let (indices, _) =
+            match_selected_file_indices_with_paths(&discovered_files, &selected_paths)?;
+        (Some(indices), HashMap::new())
+    } else {
+        (None, HashMap::new())
+    };
+
     Ok(PreparedDownload {
         torrent_bytes,
         only_files,
+        reported_paths,
         seen_peers,
     })
 }
@@ -187,6 +304,7 @@ async fn resolve_magnet_metadata(
     session: &Arc<Session>,
     candidate: &TorrentCandidate,
     options: &TorrentDownloadOptions,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<u8>, Vec<SocketAddr>)> {
     let raw_magnet = candidate
         .magnet
@@ -223,18 +341,19 @@ async fn resolve_magnet_metadata(
     };
 
     let timeout = effective_metadata_timeout(options);
-    let response = tokio::time::timeout(
-        timeout,
-        session.add_torrent(AddTorrent::from_url(magnet), Some(list_opts)),
+    let response = run_cancellable(
+        async {
+            session
+                .add_torrent(AddTorrent::from_url(magnet), Some(list_opts))
+                .await
+                .with_context(|| format!("resolve BitTorrent metadata for {label}"))
+        },
+        options.cancel_token.as_ref(),
+        deadline,
+        Some(timeout),
+        &format!("resolving BitTorrent metadata for {label}"),
     )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "timed out after {}s resolving BitTorrent metadata for {label}",
-            timeout.as_secs()
-        )
-    })?
-    .with_context(|| format!("resolve BitTorrent metadata for {label}"))?;
+    .await?;
 
     let AddTorrentResponse::ListOnly(ListOnlyResponse {
         torrent_bytes,
@@ -322,19 +441,25 @@ pub(crate) async fn load_torrent_bytes(candidate: &TorrentCandidate) -> Result<O
 
 async fn fetch_torrent_bytes_http(url: &str) -> Result<Vec<u8>> {
     let label = redact_torrent_label(url);
-    let client = build_index_http_client(20)?;
+    let client = build_index_http_client(TORRENT_HTTP_TIMEOUT.as_secs())?;
     let response = client
         .get(url)
         .send()
         .await
-        .with_context(|| format!("GET {label}"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error fetching {label}"))?;
+        .with_context(|| format!("GET {label}"))?;
     read_bounded_response(response, MAX_TORRENT_METAINFO_BYTES, &label).await
 }
 
 pub(crate) fn parse_validated_file_entries(torrent_bytes: &[u8]) -> Result<Vec<TorrentFileEntry>> {
+    let (_, entries) = parse_validated_torrent_info(torrent_bytes)?;
+    Ok(entries)
+}
+
+pub(crate) fn parse_validated_torrent_info(
+    torrent_bytes: &[u8],
+) -> Result<(String, Vec<TorrentFileEntry>)> {
     let parsed = librqbit::torrent_from_bytes(torrent_bytes).context("parse torrent metainfo")?;
+    let infohash_v1 = hex::encode(parsed.info_hash.0);
     let validated = parsed
         .info
         .data
@@ -355,32 +480,18 @@ pub(crate) fn parse_validated_file_entries(torrent_bytes: &[u8]) -> Result<Vec<T
             merkle_root: None,
         });
     }
-    Ok(entries)
+    Ok((infohash_v1, entries))
 }
 
-fn choose_target_paths(
-    discovered_files: &[TorrentFileEntry],
-    options: &TorrentDownloadOptions,
-) -> Result<Vec<String>> {
-    if !options.target_files.is_empty() {
-        return Ok(options.target_files.clone());
-    }
-    if let Some(selector) = options.file_selector.as_ref() {
-        return selector(discovered_files);
-    }
-    Ok(Vec::new())
-}
-
-pub(crate) fn match_selected_file_indices(
+fn match_selected_file_indices_with_paths(
     discovered_files: &[TorrentFileEntry],
     target_files: &[String],
-) -> Result<Option<Vec<usize>>> {
-    if target_files.is_empty() {
-        return Ok(None);
-    }
+) -> Result<(Vec<usize>, HashMap<usize, PathBuf>)> {
     let mut selected = Vec::new();
+    let mut reported_paths = HashMap::new();
     for want in target_files {
-        let want_norm = normalize_torrent_path(want);
+        let safe_want = safe_relative_path(want)?;
+        let want_norm = normalize_torrent_path(&safe_want.to_string_lossy());
         let matched = discovered_files
             .iter()
             .position(|entry| entry.path == want_norm)
@@ -396,8 +507,9 @@ pub(crate) fn match_selected_file_indices(
         if !selected.contains(&idx) {
             selected.push(idx);
         }
+        reported_paths.insert(idx, safe_want);
     }
-    Ok(Some(selected))
+    Ok((selected, reported_paths))
 }
 
 fn unique_basename_index(files: &[TorrentFileEntry], needle: &str) -> Option<usize> {
@@ -415,6 +527,7 @@ fn unique_basename_index(files: &[TorrentFileEntry], needle: &str) -> Option<usi
 async fn wait_with_progress_and_stall_check(
     handle: &Arc<ManagedTorrent>,
     options: &TorrentDownloadOptions,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let mut completion = Box::pin(handle.wait_until_completed());
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
@@ -425,7 +538,12 @@ async fn wait_with_progress_and_stall_check(
     let cancel_token = options.cancel_token.clone();
 
     loop {
+        let total_remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if total_remaining.is_some_and(|d| d.is_zero()) {
+            bail!("BitTorrent download exceeded total timeout");
+        }
         tokio::select! {
+            biased;
             _ = async {
                 match cancel_token.as_ref() {
                     Some(token) => token.cancelled().await,
@@ -433,6 +551,14 @@ async fn wait_with_progress_and_stall_check(
                 }
             } => {
                 bail!("BitTorrent download cancelled");
+            }
+            _ = async {
+                match total_remaining {
+                    Some(rem) => tokio::time::sleep(rem).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                bail!("BitTorrent download exceeded total timeout");
             }
             done = &mut completion => {
                 done.context("torrent download failed")?;
@@ -516,6 +642,7 @@ fn collect_downloaded_files(
     handle: &Arc<ManagedTorrent>,
     candidate: &TorrentCandidate,
     selected_indices: Option<&[usize]>,
+    reported_paths: &HashMap<usize, PathBuf>,
     staging_dir: &Path,
     elapsed: Duration,
 ) -> Result<TorrentDownloadResult> {
@@ -541,18 +668,24 @@ fn collect_downloaded_files(
                 }
                 let raw = info.relative_filename.to_string_lossy();
                 let safe_rel = safe_relative_path(&raw)?;
-                let norm = normalize_torrent_path(&safe_rel.to_string_lossy());
+                let torrent_norm = normalize_torrent_path(&safe_rel.to_string_lossy());
                 let staged_path = staging_dir.join(&safe_rel);
                 anyhow::ensure!(
                     staged_path.is_file(),
                     "expected downloaded torrent file missing at {}",
                     staged_path.display()
                 );
+                let reported_rel = reported_paths
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| safe_rel.clone());
+                let reported_norm = normalize_torrent_path(&reported_rel.to_string_lossy());
                 let expected_sha256 = candidate
-                    .find_file(&norm)
+                    .find_file(&reported_norm)
+                    .or_else(|| candidate.find_file(&torrent_norm))
                     .and_then(|entry| entry.sha256.clone());
                 collected.push(DownloadedTorrentFile {
-                    relative_path: safe_rel,
+                    relative_path: reported_rel,
                     staged_path,
                     size_bytes: info.len,
                     expected_sha256,

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::TorrentIndex;
 use crate::reference::{
-    build_magnet_uri, normalize_torrent_path, parse_infohash_v1, parse_infohash_v2,
-    safe_relative_path, validate_commit_sha, validate_sha256,
+    build_magnet_uri, is_safe_peer_addr, is_safe_tracker_url, normalize_torrent_path,
+    parse_infohash_v1, parse_infohash_v2, safe_relative_path, validate_commit_sha, validate_sha256,
 };
 use crate::types::{TorrentCandidate, TorrentFileEntry};
 
@@ -23,13 +23,13 @@ pub const TORRENT_HINTS_CHANNEL: &str = "torrent-hints";
 /// Maximum distinct peers retained in the gossip store.
 const MAX_GOSSIP_PEERS: usize = 256;
 /// Maximum hints retained per peer (prevents memory DoS from noisy peers).
-const MAX_HINTS_PER_PEER: usize = 64;
+const MAX_HINTS_PER_PEER: usize = 32;
 /// Maximum trackers accepted per gossiped hint.
 const MAX_GOSSIP_TRACKERS: usize = 4;
-/// Maximum tracker URL length in bytes.
-const MAX_TRACKER_URL_LEN: usize = 256;
 /// Maximum files accepted per gossiped hint.
-const MAX_GOSSIP_FILES: usize = 512;
+const MAX_GOSSIP_FILES: usize = 64;
+/// Maximum byte length of a single file path inside a gossiped hint.
+const MAX_GOSSIP_PATH_BYTES: usize = 256;
 
 /// JSON message exchanged on `mesh_channel("torrent-hints")`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,21 +61,21 @@ pub struct GossipTorrentHint {
     /// Safe relative files inside the torrent with optional SHA-256 digests.
     #[serde(default)]
     pub files: Vec<TorrentFileEntry>,
-    /// Bounded list of tracker URLs (`<= 4`).
+    /// Bounded list of tracker URLs (`<= 4`; stripped from untrusted hints).
     #[serde(default)]
     pub trackers: Vec<String>,
     /// Optional direct BitTorrent `"ip:port"` socket address when the peer is
     /// actively seeding to the mesh (enables zero-DHT cluster rollouts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_peer_addr: Option<String>,
-    /// Unix timestamp in milliseconds when the hint was announced.
+    /// Advisory sender timestamp (never used for receiver eviction ordering).
     #[serde(default)]
     pub announced_at_unix_ms: u64,
 }
 
 impl GossipTorrentHint {
     /// Validate and normalize an untrusted hint received from a mesh peer.
-    pub fn validate_and_normalize(mut self) -> Result<Self> {
+    pub fn validate_and_normalize(mut self, allow_loopback_peers: bool) -> Result<Self> {
         let infohash_v1 = parse_infohash_v1(&self.infohash_v1)?;
         self.infohash_v1 = infohash_v1;
         self.infohash_v2 = self
@@ -85,7 +85,11 @@ impl GossipTorrentHint {
 
         if let Some(repo) = self.repo.as_deref() {
             let trimmed = repo.trim();
-            if trimmed.is_empty() || !trimmed.contains('/') || trimmed.len() > 256 {
+            if trimmed.is_empty()
+                || !trimmed.contains('/')
+                || trimmed.len() > 256
+                || trimmed.chars().any(|c| c.is_control())
+            {
                 bail!("gossip hint has invalid repo {repo:?}");
             }
             self.repo = Some(trimmed.to_string());
@@ -100,6 +104,10 @@ impl GossipTorrentHint {
         }
         let mut clean_files = Vec::with_capacity(self.files.len());
         for mut file in self.files {
+            anyhow::ensure!(
+                file.path.len() <= MAX_GOSSIP_PATH_BYTES,
+                "gossip hint file path exceeds {MAX_GOSSIP_PATH_BYTES} bytes"
+            );
             let safe = safe_relative_path(&file.path)?;
             file.path = normalize_torrent_path(&safe.to_string_lossy());
             file.sha256 = file.sha256.as_deref().and_then(|s| validate_sha256(s).ok());
@@ -112,14 +120,8 @@ impl GossipTorrentHint {
         self.files = clean_files;
 
         self.trackers.truncate(MAX_GOSSIP_TRACKERS);
-        self.trackers.retain(|tr| {
-            let trimmed = tr.trim();
-            !trimmed.is_empty()
-                && trimmed.len() <= MAX_TRACKER_URL_LEN
-                && (trimmed.starts_with("http://")
-                    || trimmed.starts_with("https://")
-                    || trimmed.starts_with("udp://"))
-        });
+        self.trackers
+            .retain(|tr| is_safe_tracker_url(tr, allow_loopback_peers));
 
         if let Some(addr) = self.bt_peer_addr.as_deref() {
             let trimmed = addr.trim();
@@ -129,13 +131,16 @@ impl GossipTorrentHint {
                 let parsed: SocketAddr = trimmed
                     .parse()
                     .map_err(|_| anyhow::anyhow!("invalid gossip bt_peer_addr {addr:?}"))?;
+                anyhow::ensure!(
+                    is_safe_peer_addr(parsed, allow_loopback_peers),
+                    "gossip bt_peer_addr {addr:?} is not a routable peer address"
+                );
                 self.bt_peer_addr = Some(parsed.to_string());
             }
         }
 
-        if self.announced_at_unix_ms == 0 {
-            self.announced_at_unix_ms = now_unix_ms();
-        }
+        // Stamp receive time locally so peers cannot manipulate eviction order.
+        self.announced_at_unix_ms = now_unix_ms();
         Ok(self)
     }
 
@@ -152,6 +157,12 @@ pub struct GossipSnapshot {
     pub local_hints: usize,
 }
 
+#[derive(Clone, Debug)]
+struct StoredHint {
+    hint: GossipTorrentHint,
+    received_at_unix_ms: u64,
+}
+
 /// Bounded in-memory store of mesh-gossiped torrent hints keyed by peer ID and infohash.
 #[derive(Default)]
 pub struct GossipStore {
@@ -160,10 +171,10 @@ pub struct GossipStore {
 
 #[derive(Default)]
 struct GossipStoreInner {
-    /// `peer_id -> (infohash_v1 -> hint)`
-    by_peer: HashMap<String, BTreeMap<String, GossipTorrentHint>>,
+    /// `peer_id -> (infohash_v1 -> stored hint)`
+    by_peer: HashMap<String, BTreeMap<String, StoredHint>>,
     /// Hints produced locally by this node (for answering `RequestHints` and `peer_up`).
-    local_hints: BTreeMap<String, GossipTorrentHint>,
+    local_hints: BTreeMap<String, StoredHint>,
 }
 
 impl GossipStore {
@@ -172,46 +183,62 @@ impl GossipStore {
     }
 
     /// Record a validated hint received from `peer_id`.
-    pub fn record_peer_hint(&self, peer_id: &str, hint: GossipTorrentHint) -> Result<()> {
-        let hint = hint.validate_and_normalize()?;
+    pub fn record_peer_hint(
+        &self,
+        peer_id: &str,
+        hint: GossipTorrentHint,
+        allow_loopback_peers: bool,
+    ) -> Result<()> {
+        let hint = hint.validate_and_normalize(allow_loopback_peers)?;
+        let now = now_unix_ms();
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.by_peer.contains_key(peer_id) && guard.by_peer.len() >= MAX_GOSSIP_PEERS {
-            // Evict the peer with the oldest latest announcement.
-            if let Some(evict_peer) = guard
+        if !guard.by_peer.contains_key(peer_id)
+            && guard.by_peer.len() >= MAX_GOSSIP_PEERS
+            && let Some(evict_peer) = guard
                 .by_peer
                 .iter()
                 .min_by_key(|(_, hints)| {
                     hints
                         .values()
-                        .map(|h| h.announced_at_unix_ms)
+                        .map(|h| h.received_at_unix_ms)
                         .max()
                         .unwrap_or(0)
                 })
                 .map(|(id, _)| id.clone())
-            {
-                guard.by_peer.remove(&evict_peer);
-            }
+        {
+            guard.by_peer.remove(&evict_peer);
         }
         let peer_map = guard.by_peer.entry(peer_id.to_string()).or_default();
         if !peer_map.contains_key(&hint.infohash_v1)
             && peer_map.len() >= MAX_HINTS_PER_PEER
             && let Some(oldest_key) = peer_map
                 .iter()
-                .min_by_key(|(_, h)| h.announced_at_unix_ms)
+                .min_by_key(|(_, h)| h.received_at_unix_ms)
                 .map(|(k, _)| k.clone())
         {
             peer_map.remove(&oldest_key);
         }
-        peer_map.insert(hint.infohash_v1.clone(), hint);
+        peer_map.insert(
+            hint.infohash_v1.clone(),
+            StoredHint {
+                hint,
+                received_at_unix_ms: now,
+            },
+        );
         Ok(())
     }
 
     /// Record a local hint produced by this node (for announcing to new peers).
-    pub fn record_local_hint(&self, hint: GossipTorrentHint) -> Result<GossipTorrentHint> {
-        let hint = hint.validate_and_normalize()?;
+    pub fn record_local_hint(
+        &self,
+        hint: GossipTorrentHint,
+        allow_loopback_peers: bool,
+    ) -> Result<GossipTorrentHint> {
+        let hint = hint.validate_and_normalize(allow_loopback_peers)?;
+        let now = now_unix_ms();
         let mut guard = self
             .inner
             .write()
@@ -221,14 +248,18 @@ impl GossipStore {
             && let Some(oldest_key) = guard
                 .local_hints
                 .iter()
-                .min_by_key(|(_, h)| h.announced_at_unix_ms)
+                .min_by_key(|(_, h)| h.received_at_unix_ms)
                 .map(|(k, _)| k.clone())
         {
             guard.local_hints.remove(&oldest_key);
         }
-        guard
-            .local_hints
-            .insert(hint.infohash_v1.clone(), hint.clone());
+        guard.local_hints.insert(
+            hint.infohash_v1.clone(),
+            StoredHint {
+                hint: hint.clone(),
+                received_at_unix_ms: now,
+            },
+        );
         Ok(hint)
     }
 
@@ -250,19 +281,24 @@ impl GossipStore {
         guard
             .local_hints
             .values()
-            .filter(|hint| match repo {
-                Some(want) => hint
+            .filter(|stored| match repo {
+                Some(want) => stored
+                    .hint
                     .repo
                     .as_deref()
                     .is_some_and(|r| r.eq_ignore_ascii_case(want)),
                 None => true,
             })
-            .cloned()
+            .map(|stored| stored.hint.clone())
             .collect()
     }
 
-    /// Return all known direct peer `SocketAddr`s advertising `infohash_v1`.
-    pub fn direct_peers_for_infohash(&self, infohash_v1: &str) -> Vec<SocketAddr> {
+    /// Return all safe direct peer `SocketAddr`s advertising `infohash_v1`.
+    pub fn direct_peers_for_infohash(
+        &self,
+        infohash_v1: &str,
+        allow_loopback_peers: bool,
+    ) -> Vec<SocketAddr> {
         let needle = infohash_v1.trim().to_ascii_lowercase();
         let guard = self
             .inner
@@ -270,8 +306,9 @@ impl GossipStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut peers = Vec::new();
         for peer_hints in guard.by_peer.values() {
-            if let Some(hint) = peer_hints.get(&needle)
-                && let Some(addr) = hint.parsed_peer_addr()
+            if let Some(stored) = peer_hints.get(&needle)
+                && let Some(addr) = stored.hint.parsed_peer_addr()
+                && is_safe_peer_addr(addr, allow_loopback_peers)
                 && !peers.contains(&addr)
             {
                 peers.push(addr);
@@ -286,20 +323,20 @@ impl GossipStore {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut merged: BTreeMap<String, GossipTorrentHint> = BTreeMap::new();
+        let mut merged: BTreeMap<String, StoredHint> = BTreeMap::new();
         for peer_hints in guard.by_peer.values() {
-            for (ih, hint) in peer_hints {
+            for (ih, stored) in peer_hints {
                 merged
                     .entry(ih.clone())
                     .and_modify(|existing| {
-                        if hint.announced_at_unix_ms > existing.announced_at_unix_ms {
-                            *existing = hint.clone();
+                        if stored.received_at_unix_ms > existing.received_at_unix_ms {
+                            *existing = stored.clone();
                         }
                     })
-                    .or_insert_with(|| hint.clone());
+                    .or_insert_with(|| stored.clone());
             }
         }
-        merged.into_values().collect()
+        merged.into_values().map(|s| s.hint).collect()
     }
 
     pub fn snapshot(&self) -> GossipSnapshot {
@@ -317,11 +354,17 @@ impl GossipStore {
 
     /// Aggregate matching peer hints for `(repo, revision)` into deduplicated
     /// [`TorrentCandidate`]s with pooled `direct_peers` for cluster swarming.
+    ///
+    /// **Trust boundary:** When `trust_mesh_gossip == false`, SHA-256 digests,
+    /// revision authority, and third-party trackers are stripped from gossip
+    /// candidates so an untrusted peer can NEVER poison the host's cache or
+    /// aim outbound tracker requests.
     pub fn resolve_candidates(
         &self,
         repo: &str,
         revision: Option<&str>,
         trust_mesh_gossip: bool,
+        allow_loopback_peers: bool,
     ) -> Vec<TorrentCandidate> {
         let guard = self
             .inner
@@ -331,7 +374,8 @@ impl GossipStore {
         let mut grouped: BTreeMap<String, TorrentCandidate> = BTreeMap::new();
 
         for peer_hints in guard.by_peer.values() {
-            for hint in peer_hints.values() {
+            for stored in peer_hints.values() {
+                let hint = &stored.hint;
                 let Some(hint_repo) = hint.repo.as_deref() else {
                     continue;
                 };
@@ -345,13 +389,32 @@ impl GossipStore {
                 }
 
                 let entry = grouped.entry(hint.infohash_v1.clone()).or_insert_with(|| {
+                    let trackers = if trust_mesh_gossip {
+                        hint.trackers
+                            .iter()
+                            .filter(|tr| is_safe_tracker_url(tr, allow_loopback_peers))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    let files: Vec<TorrentFileEntry> = hint
+                        .files
+                        .iter()
+                        .map(|f| TorrentFileEntry {
+                            path: f.path.clone(),
+                            size_bytes: f.size_bytes,
+                            sha256: trust_mesh_gossip.then(|| f.sha256.clone()).flatten(),
+                            merkle_root: trust_mesh_gossip.then(|| f.merkle_root.clone()).flatten(),
+                        })
+                        .collect();
+                    let all_have_sha =
+                        !files.is_empty() && files.iter().all(|f| f.sha256.is_some());
                     let magnet = build_magnet_uri(
                         Some(&hint.infohash_v1),
                         hint.infohash_v2.as_deref(),
-                        &hint.trackers,
+                        &trackers,
                     );
-                    let all_have_sha =
-                        !hint.files.is_empty() && hint.files.iter().all(|f| f.sha256.is_some());
                     TorrentCandidate {
                         source_index: "gossip".to_string(),
                         infohash_v1: Some(hint.infohash_v1.clone()),
@@ -359,33 +422,37 @@ impl GossipStore {
                         magnet,
                         torrent_url: None,
                         torrent_bytes: None,
-                        revision: hint.revision.clone(),
-                        files: hint.files.clone(),
-                        trackers: hint.trackers.clone(),
+                        revision: trust_mesh_gossip.then(|| hint.revision.clone()).flatten(),
+                        files,
+                        trackers,
                         direct_peers: Vec::new(),
                         seeders: Some(0),
+                        attested_branches: Vec::new(),
                         trusted_manifest: trust_mesh_gossip && all_have_sha,
                     }
                 });
 
                 if let Some(addr) = hint.parsed_peer_addr()
+                    && is_safe_peer_addr(addr, allow_loopback_peers)
                     && !entry.direct_peers.contains(&addr)
                 {
                     entry.direct_peers.push(addr);
                     entry.seeders = Some(entry.direct_peers.len() as u32);
                 }
-                for tracker in &hint.trackers {
-                    if !entry.trackers.contains(tracker)
-                        && entry.trackers.len() < MAX_GOSSIP_TRACKERS
-                    {
-                        entry.trackers.push(tracker.clone());
+                if trust_mesh_gossip {
+                    for tracker in &hint.trackers {
+                        if is_safe_tracker_url(tracker, allow_loopback_peers)
+                            && !entry.trackers.contains(tracker)
+                            && entry.trackers.len() < MAX_GOSSIP_TRACKERS
+                        {
+                            entry.trackers.push(tracker.clone());
+                        }
                     }
                 }
             }
         }
 
         let mut candidates: Vec<TorrentCandidate> = grouped.into_values().collect();
-        // Prefer swarms with the most live direct mesh peers.
         candidates.sort_by_key(|a| std::cmp::Reverse(a.direct_peers.len()));
         candidates
     }
@@ -395,13 +462,19 @@ impl GossipStore {
 pub struct GossipTorrentIndex {
     store: Arc<GossipStore>,
     trust_mesh_gossip: bool,
+    allow_loopback_peers: bool,
 }
 
 impl GossipTorrentIndex {
-    pub fn new(store: Arc<GossipStore>, trust_mesh_gossip: bool) -> Self {
+    pub fn new(
+        store: Arc<GossipStore>,
+        trust_mesh_gossip: bool,
+        allow_loopback_peers: bool,
+    ) -> Self {
         Self {
             store,
             trust_mesh_gossip,
+            allow_loopback_peers,
         }
     }
 
@@ -421,9 +494,12 @@ impl TorrentIndex for GossipTorrentIndex {
         repo: &str,
         revision: Option<&str>,
     ) -> Result<Vec<TorrentCandidate>> {
-        Ok(self
-            .store
-            .resolve_candidates(repo, revision, self.trust_mesh_gossip))
+        Ok(self.store.resolve_candidates(
+            repo,
+            revision,
+            self.trust_mesh_gossip,
+            self.allow_loopback_peers,
+        ))
     }
 }
 
