@@ -628,24 +628,25 @@ async fn execute_fetch(
         }
     }
 
-    let mut options = TorrentDownloadOptions::new(dest_dir.to_path_buf());
-    options.target_files = prepared.target_files;
-    options.enable_dht = cfg.enable_dht;
-    options.disable_trackers = cfg.disable_trackers;
-    options.enable_lsd = cfg.enable_lsd;
-    options.max_upload_bytes_per_sec = cfg.max_upload_bytes_per_sec;
-    options.stall_timeout = cfg.stall_timeout();
-    options.total_timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    options.initial_peers = prepared.candidate.direct_peers.clone();
-    options.cancel_token = Some(cancel_token);
-    options.allow_loopback_peers = cfg.allow_loopback_peers;
-    if fetch.direct_uri.is_some() {
-        let selector = prepared.direct_selector.clone();
-        options.file_selector = Some(Arc::new(move |files| match selector.as_deref() {
-            Some(sel) => select_files_for_direct_uri_selector(files, sel),
-            None => select_primary_gguf_for_direct_uri(files),
-        }));
-    }
+    let remaining_total = match deadline {
+        Some(limit) => {
+            let rem = limit.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!("BitTorrent fetch exceeded total timeout before transfer started");
+            }
+            Some(rem)
+        }
+        None => None,
+    };
+
+    let options = build_fetch_download_options(
+        cfg,
+        dest_dir,
+        &prepared,
+        fetch.direct_uri.is_some(),
+        remaining_total,
+        cancel_token.clone(),
+    );
 
     let download = download_torrent_files(&prepared.candidate, &options).await?;
     state
@@ -689,28 +690,24 @@ async fn execute_fetch(
         });
     }
 
-    // M2 + M3: only remember repo-addressed fetches for `notify_cached`
-    // re-announcement (never direct-URI magnets or private tracker passkeys),
-    // and hash the actual staged bytes on a blocking thread so a swarm whose
-    // content later failed host verification can NEVER match a subsequent HF hit.
-    if let Some(repo_name) = prepared.repo_name {
-        let hint_files = compute_staged_hint_files(staged_paths_for_hash).await?;
-        let hint = GossipTorrentHint {
-            repo: Some(repo_name),
-            revision: prepared.authoritative_revision.clone(),
-            infohash_v1: download.infohash_v1.clone(),
-            infohash_v2: download.infohash_v2.clone(),
-            files: hint_files,
-            trackers: Vec::new(),
-            bt_peer_addr: None,
-            announced_at_unix_ms: now_unix_ms(),
-        };
-        let key = recent_hint_key(
-            fetch.repo.as_deref(),
-            None,
-            out_files.iter().map(|f| f.relative_path.as_str()),
-        );
-        record_recent_hint(state, key, hint).await;
+    if cfg.gossip_enabled
+        && cfg.mesh_seeding == MeshSeedingMode::Disabled
+        && let Some(repo_name) = prepared.repo_name
+    {
+        maybe_record_recent_fetch_hint(
+            state,
+            RecentHintRecord {
+                repo_name,
+                authoritative_revision: prepared.authoritative_revision.clone(),
+                infohash_v1: download.infohash_v1.clone(),
+                infohash_v2: download.infohash_v2.clone(),
+                staged_paths_for_hash,
+                paths: out_files.iter().map(|f| f.relative_path.clone()).collect(),
+            },
+            &cancel_token,
+            deadline,
+        )
+        .await;
     }
 
     let primary_relative_path = out_files.first().map(|f| f.relative_path.clone());
@@ -722,6 +719,86 @@ async fn execute_fetch(
         total_bytes: download.total_bytes,
         elapsed_ms: download.elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
     })
+}
+
+struct RecentHintRecord {
+    repo_name: String,
+    authoritative_revision: Option<String>,
+    infohash_v1: String,
+    infohash_v2: Option<String>,
+    staged_paths_for_hash: Vec<(String, PathBuf, u64)>,
+    paths: Vec<String>,
+}
+
+fn build_fetch_download_options(
+    cfg: &BitTorrentPluginConfig,
+    dest_dir: &Path,
+    prepared: &PreparedFetchTarget,
+    is_direct_uri: bool,
+    remaining_total: Option<Duration>,
+    cancel_token: CancellationToken,
+) -> TorrentDownloadOptions {
+    let mut options = TorrentDownloadOptions::new(dest_dir.to_path_buf());
+    options.target_files = prepared.target_files.clone();
+    options.enable_dht = cfg.enable_dht;
+    options.disable_trackers = cfg.disable_trackers;
+    options.enable_lsd = cfg.enable_lsd;
+    options.max_upload_bytes_per_sec = cfg.max_upload_bytes_per_sec;
+    options.stall_timeout = cfg.stall_timeout();
+    options.total_timeout = remaining_total;
+    options.initial_peers = prepared.candidate.direct_peers.clone();
+    options.cancel_token = Some(cancel_token);
+    options.allow_loopback_peers = cfg.allow_loopback_peers;
+    if is_direct_uri {
+        let selector = prepared.direct_selector.clone();
+        options.file_selector = Some(Arc::new(move |files| match selector.as_deref() {
+            Some(sel) => select_files_for_direct_uri_selector(files, sel),
+            None => select_primary_gguf_for_direct_uri(files),
+        }));
+    }
+    options
+}
+
+async fn maybe_record_recent_fetch_hint(
+    state: &PluginState,
+    record: RecentHintRecord,
+    cancel_token: &CancellationToken,
+    deadline: Option<Instant>,
+) {
+    match run_cancellable(
+        compute_staged_hint_files(record.staged_paths_for_hash),
+        Some(cancel_token),
+        deadline,
+        None,
+        "hashing staged files for gossip hint",
+    )
+    .await
+    {
+        Ok(hint_files) => {
+            let hint = GossipTorrentHint {
+                repo: Some(record.repo_name.clone()),
+                revision: record.authoritative_revision,
+                infohash_v1: record.infohash_v1,
+                infohash_v2: record.infohash_v2,
+                files: hint_files,
+                trackers: Vec::new(),
+                bt_peer_addr: None,
+                announced_at_unix_ms: now_unix_ms(),
+            };
+            let key = recent_hint_key(
+                Some(&record.repo_name),
+                None,
+                record.paths.iter().map(String::as_str),
+            );
+            record_recent_hint(state, key, hint).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "skipping recent gossip hint registration after staged-file hashing error"
+            );
+        }
+    }
 }
 
 async fn compute_staged_hint_files(

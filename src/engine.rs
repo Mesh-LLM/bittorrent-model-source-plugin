@@ -519,22 +519,29 @@ fn validate_embedded_torrent_trackers(
     parsed: &librqbit::TorrentMetaV1<librqbit::ByteBuf<'_>>,
     allow_loopback_peers: bool,
 ) -> Result<()> {
-    if let Some(announce) = parsed.announce.as_ref() {
-        let raw = std::str::from_utf8(announce.as_ref())
-            .context("torrent announce URL is not valid UTF-8")?;
+    let check_one = |bytes: &[u8], kind: &str| -> Result<()> {
+        let raw =
+            std::str::from_utf8(bytes).with_context(|| format!("torrent {kind} is not UTF-8"))?;
+        let trimmed = raw.trim();
+        // Skip schemes librqbit itself ignores (e.g. `wss://` WebTorrent trackers);
+        // fail closed on any http/https/udp tracker targeting an unsafe host (L-2).
+        if let Ok(url) = url::Url::parse(trimmed)
+            && !matches!(url.scheme(), "http" | "https" | "udp")
+        {
+            return Ok(());
+        }
         anyhow::ensure!(
-            is_safe_tracker_url(raw, allow_loopback_peers),
-            "torrent metainfo contains unsafe announce URL"
+            is_safe_tracker_url(trimmed, allow_loopback_peers),
+            "torrent metainfo contains unsafe {kind} URL"
         );
+        Ok(())
+    };
+    if let Some(announce) = parsed.announce.as_ref() {
+        check_one(announce.as_ref(), "announce")?;
     }
     for tier in &parsed.announce_list {
         for tracker in tier {
-            let raw = std::str::from_utf8(tracker.as_ref())
-                .context("torrent announce-list URL is not valid UTF-8")?;
-            anyhow::ensure!(
-                is_safe_tracker_url(raw, allow_loopback_peers),
-                "torrent metainfo contains unsafe announce-list URL"
-            );
+            check_one(tracker.as_ref(), "announce-list")?;
         }
     }
     Ok(())

@@ -32,8 +32,11 @@ use crate::types::TorrentFileEntry;
 
 /// Bounded number of concurrently seeded torrents in one plugin process.
 const MAX_SEEDING_TORRENTS: usize = 32;
-/// Maximum time allowed for initial local piece verification before seeding.
-const SEED_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Base timeout for local piece verification before seeding (scaled upward for large models).
+const SEED_VERIFY_BASE_TIMEOUT_SECS: u64 = 120;
+const SEED_VERIFY_MAX_TIMEOUT_SECS: u64 = 30 * 60;
+/// Conservative local hashing throughput assumption (25 MiB/s) for sizing verify timeout.
+const SEED_VERIFY_BYTES_PER_SEC: u64 = 25 * 1024 * 1024;
 
 /// Input file description for seeding verified local files.
 #[derive(Clone, Debug)]
@@ -153,14 +156,24 @@ impl MeshSeeder {
             ensure_seeding_session(&mut guard, config).await?
         };
 
-        // 2. Build a private per-torrent view directory with exact relative
-        //    paths hardlinked (or copied) from canonical cached files — works
-        //    cleanly for HF cache symlinks (`snapshots/<rev>/<file> -> ../../blobs/<sha>`)
-        //    without ever writing into `blobs/`.
+        // 2. Build a private per-torrent hardlinked view off the async runtime
+        //    so multi-GB files never block tokio workers or duplicate bytes
+        //    across filesystems (M-2).
         let view_dir = seed_root.join(format!("view-{}", uuid::Uuid::new_v4()));
         let mut view_guard = ViewDirGuard::new(view_dir.clone());
+        let view_dir_for_task = view_dir.clone();
+        let repo_for_task = repo.map(str::to_string);
+        let inputs_for_task = inputs.to_vec();
         let (torrent_root, output_folder, torrent_name, file_entries, total_bytes) =
-            prepare_seeding_view(&view_dir, repo, inputs)?;
+            tokio::task::spawn_blocking(move || {
+                prepare_seeding_view(
+                    &view_dir_for_task,
+                    repo_for_task.as_deref(),
+                    &inputs_for_task,
+                )
+            })
+            .await
+            .context("join seeding view preparation task")??;
 
         // 3. Hash & build metainfo OUTSIDE the lock with piece size scaled to
         //    total model size so even 100 GiB models stay well under the 32 MiB
@@ -198,32 +211,15 @@ impl MeshSeeder {
 
         let mut added_torrent_id = None;
         if !already_seeded {
-            let response = session
-                .add_torrent(
-                    AddTorrent::from_bytes(torrent_bytes),
-                    Some(AddTorrentOptions {
-                        output_folder: Some(output_folder.display().to_string()),
-                        overwrite: true,
-                        disable_trackers: true,
-                        ..Default::default()
-                    }),
+            added_torrent_id = Some(
+                register_and_verify_seeded_torrent(
+                    &session,
+                    torrent_bytes,
+                    &output_folder,
+                    total_bytes,
                 )
-                .await
-                .context("register seeded torrent in mesh seeding session")?;
-            let handle = response
-                .into_handle()
-                .context("seeder returned no handle")?;
-            let torrent_id = handle.id();
-            if let Err(err) =
-                tokio::time::timeout(SEED_VERIFY_TIMEOUT, handle.wait_until_completed())
-                    .await
-                    .map_err(|_| anyhow::anyhow!("timed out verifying seeded torrent pieces"))
-                    .and_then(|res| res.context("verify seeded torrent pieces reached 100%"))
-            {
-                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), false).await;
-                return Err(err);
-            }
-            added_torrent_id = Some(torrent_id);
+                .await?,
+            );
         }
 
         let advertised_addr = select_advertised_peer_addr(config, bound_addr);
@@ -301,6 +297,44 @@ impl MeshSeeder {
 struct ViewDirGuard {
     path: PathBuf,
     armed: bool,
+}
+
+async fn register_and_verify_seeded_torrent(
+    session: &Arc<Session>,
+    torrent_bytes: Vec<u8>,
+    output_folder: &Path,
+    total_bytes: u64,
+) -> Result<usize> {
+    let response = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent_bytes),
+            Some(AddTorrentOptions {
+                output_folder: Some(output_folder.display().to_string()),
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .context("register seeded torrent in mesh seeding session")?;
+    let handle = response
+        .into_handle()
+        .context("seeder returned no handle")?;
+    let torrent_id = handle.id();
+    let verify_timeout = Duration::from_secs(
+        SEED_VERIFY_BASE_TIMEOUT_SECS
+            .saturating_add(total_bytes / SEED_VERIFY_BYTES_PER_SEC)
+            .min(SEED_VERIFY_MAX_TIMEOUT_SECS),
+    );
+    if let Err(err) = tokio::time::timeout(verify_timeout, handle.wait_until_completed())
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out verifying seeded torrent pieces"))
+        .and_then(|res| res.context("verify seeded torrent pieces reached 100%"))
+    {
+        let _ = session.delete(TorrentIdOrHash::Id(torrent_id), false).await;
+        return Err(err);
+    }
+    Ok(torrent_id)
 }
 
 impl ViewDirGuard {
@@ -446,14 +480,13 @@ fn prepare_seeding_view(
 }
 
 fn link_or_copy_read_source(src: &Path, dst: &Path) -> Result<()> {
-    if std::fs::hard_link(src, dst).is_ok() {
-        return Ok(());
-    }
-    // Cross-filesystem fallback: copy rather than symlink so librqbit never
-    // follows a symlink into the canonical HF `blobs/` directory.
-    std::fs::copy(src, dst)
-        .with_context(|| format!("copy {} to {}", src.display(), dst.display()))?;
-    Ok(())
+    std::fs::hard_link(src, dst).with_context(|| {
+        format!(
+            "hardlink {} -> {} failed (mesh seeding requires plugin cache directory and model cache to be on the same filesystem to avoid duplicating multi-GB weights; set XDG_CACHE_HOME onto the model cache filesystem)",
+            src.display(),
+            dst.display()
+        )
+    })
 }
 
 async fn ensure_seeding_session(

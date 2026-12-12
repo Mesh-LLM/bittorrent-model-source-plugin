@@ -387,23 +387,48 @@ pub fn is_safe_tracker_url(raw: &str, allow_loopback: bool) -> bool {
         Some(url::Host::Domain(domain)) => {
             // Non-special URL schemes like `udp://127.0.0.1:6969` parse their host
             // as an opaque `Host::Domain` in the `url` crate — parse literal IPv4/IPv6
-            // addresses explicitly so loopback and link-local/IMDS IPs are still blocked.
+            // addresses explicitly and reject legacy numeric IPv4 shorthands
+            // (e.g. `2130706433`, `127.1`, `0177.0.0.1`) so loopback and link-local
+            // addresses cannot bypass the guard (L-1).
             let stripped = domain.trim_start_matches('[').trim_end_matches(']');
             if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
                 return is_safe_peer_addr(std::net::SocketAddr::new(ip, 80), allow_loopback);
             }
-            let lower = domain.to_ascii_lowercase();
+            if looks_like_numeric_ipv4_host(stripped) {
+                return false;
+            }
+            let lower = stripped.to_ascii_lowercase();
+            let normalized_host = lower.trim_end_matches('.');
             if !allow_loopback
-                && (lower == "localhost"
-                    || lower.ends_with(".localhost")
-                    || lower == "metadata.google.internal")
+                && (normalized_host == "localhost"
+                    || normalized_host.ends_with(".localhost")
+                    || normalized_host == "metadata.google.internal")
             {
                 return false;
             }
-            !lower.is_empty()
+            !normalized_host.is_empty()
         }
         None => false,
     }
+}
+
+fn looks_like_numeric_ipv4_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    host.split('.').all(|label| {
+        if label.is_empty() {
+            return false;
+        }
+        if let Some(hex) = label
+            .strip_prefix("0x")
+            .or_else(|| label.strip_prefix("0X"))
+        {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            label.bytes().all(|b| b.is_ascii_digit())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -430,6 +455,15 @@ mod tests {
     #[test]
     fn tracker_url_guard_blocks_unsafe_udp_and_http_ip_literals() {
         assert!(!is_safe_tracker_url("udp://127.0.0.1:6969/announce", false));
+        assert!(!is_safe_tracker_url(
+            "udp://2130706433:6969/announce",
+            false
+        ));
+        assert!(!is_safe_tracker_url("udp://127.1:6969/announce", false));
+        assert!(!is_safe_tracker_url(
+            "http://localhost.:8080/announce",
+            false
+        ));
         assert!(!is_safe_tracker_url(
             "udp://169.254.169.254:6969/announce",
             false

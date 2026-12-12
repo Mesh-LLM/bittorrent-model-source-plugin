@@ -542,19 +542,28 @@ async fn read_exact_with_peer_wakeup(
     stream: &mut BoxedFileStream,
     buf: &mut [u8],
 ) -> std::io::Result<()> {
+    const MIN_RESET_INTERVAL: Duration = Duration::from_secs(2);
     let read_fut = stream.read_exact(buf);
     tokio::pin!(read_fut);
     let mut wakeup = tokio::time::interval(Duration::from_millis(250));
     wakeup.tick().await;
+    let mut last_reset: Option<Instant> = None;
     loop {
         tokio::select! {
             res = &mut read_fut => return res.map(|_| ()),
             _ = wakeup.tick() => {
+                if last_reset.is_some_and(|ts| ts.elapsed() < MIN_RESET_INTERVAL) {
+                    continue;
+                }
                 if let Some(live) = handle.stats().live {
                     let ps = live.snapshot.peer_stats;
-                    if ps.live == 0 && ps.connecting == 0 {
-                        // Reset stuck NotNeeded / Dead / Queued peer table in
-                        // librqbit 9.1.0 while preserving cached pieces and streams.
+                    // Only reset when peers have already been discovered (`seen > 0`)
+                    // and none are live or connecting (covering dead, not_needed,
+                    // queued, and librqbit 9.1.0's stuck-on-disconnect peer state) —
+                    // never interrupt a cold tracker/DHT lookup (`seen == 0`) (M-1).
+                    let all_seen_stuck = ps.seen > 0 && ps.live == 0 && ps.connecting == 0;
+                    if all_seen_stuck {
+                        last_reset = Some(Instant::now());
                         let _ = session.pause(handle).await;
                         let _ = session.unpause(handle).await;
                     }
