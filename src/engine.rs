@@ -271,7 +271,7 @@ fn prepare_from_torrent_bytes(
     seen_peers: Vec<SocketAddr>,
     options: &TorrentDownloadOptions,
 ) -> Result<PreparedDownload> {
-    let (actual_v1, discovered_files) = parse_validated_torrent_info_checked(
+    let (actual_v1, indexed_files) = parse_validated_torrent_info_checked(
         &torrent_bytes,
         !options.disable_trackers,
         options.allow_loopback_peers,
@@ -285,12 +285,15 @@ fn prepare_from_torrent_bytes(
 
     let (only_files, reported_paths) = if !options.target_files.is_empty() {
         let (indices, overrides) =
-            match_selected_file_indices_with_paths(&discovered_files, &options.target_files)?;
+            match_selected_file_indices_with_paths(&indexed_files, &options.target_files)?;
         (Some(indices), overrides)
     } else if let Some(selector) = options.file_selector.as_ref() {
-        let selected_paths = selector(&discovered_files)?;
-        let (indices, _) =
-            match_selected_file_indices_with_paths(&discovered_files, &selected_paths)?;
+        let real_files: Vec<TorrentFileEntry> = indexed_files
+            .iter()
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let selected_paths = selector(&real_files)?;
+        let (indices, _) = match_selected_file_indices_with_paths(&indexed_files, &selected_paths)?;
         (Some(indices), HashMap::new())
     } else {
         (None, HashMap::new())
@@ -479,14 +482,14 @@ pub(crate) fn parse_validated_file_entries(
 ) -> Result<Vec<TorrentFileEntry>> {
     let (_, entries) =
         parse_validated_torrent_info_checked(torrent_bytes, check_trackers, allow_loopback_peers)?;
-    Ok(entries)
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
 pub(crate) fn parse_validated_torrent_info_checked(
     torrent_bytes: &[u8],
     check_trackers: bool,
     allow_loopback_peers: bool,
-) -> Result<(String, Vec<TorrentFileEntry>)> {
+) -> Result<(String, Vec<(usize, TorrentFileEntry)>)> {
     let parsed = librqbit::torrent_from_bytes(torrent_bytes).context("parse torrent metainfo")?;
     if check_trackers {
         validate_embedded_torrent_trackers(&parsed, allow_loopback_peers)?;
@@ -497,20 +500,31 @@ pub(crate) fn parse_validated_torrent_info_checked(
         .data
         .validate()
         .context("validate torrent info")?;
+    let max_raw_entries = MAX_TORRENT_FILES.saturating_mul(2).saturating_add(1);
     let mut entries = Vec::new();
-    for detail in validated.iter_file_details() {
+    for (idx, detail) in validated.iter_file_details().enumerate() {
+        anyhow::ensure!(
+            idx < max_raw_entries,
+            "torrent exceeds maximum allowed metainfo file entries ({max_raw_entries})"
+        );
+        if detail.attrs().padding {
+            continue;
+        }
         anyhow::ensure!(
             entries.len() < MAX_TORRENT_FILES,
             "torrent exceeds maximum allowed file count ({MAX_TORRENT_FILES})"
         );
         let raw = detail.filename.to_pathbuf().to_string_lossy().into_owned();
         let safe = safe_relative_path(&raw)?;
-        entries.push(TorrentFileEntry {
-            path: normalize_torrent_path(&safe.to_string_lossy()),
-            size_bytes: Some(detail.len),
-            sha256: None,
-            merkle_root: None,
-        });
+        entries.push((
+            idx,
+            TorrentFileEntry {
+                path: normalize_torrent_path(&safe.to_string_lossy()),
+                size_bytes: Some(detail.len),
+                sha256: None,
+                merkle_root: None,
+            },
+        ));
     }
     Ok((infohash_v1, entries))
 }
@@ -548,7 +562,7 @@ fn validate_embedded_torrent_trackers(
 }
 
 fn match_selected_file_indices_with_paths(
-    discovered_files: &[TorrentFileEntry],
+    discovered_files: &[(usize, TorrentFileEntry)],
     target_files: &[String],
 ) -> Result<(Vec<usize>, HashMap<usize, PathBuf>)> {
     let mut selected = Vec::new();
@@ -558,11 +572,13 @@ fn match_selected_file_indices_with_paths(
         let want_norm = normalize_torrent_path(&safe_want.to_string_lossy());
         let matched = discovered_files
             .iter()
-            .position(|entry| entry.path == want_norm)
+            .find(|(_, entry)| entry.path == want_norm)
+            .map(|(idx, _)| *idx)
             .or_else(|| {
                 discovered_files
                     .iter()
-                    .position(|entry| entry.path.eq_ignore_ascii_case(&want_norm))
+                    .find(|(_, entry)| entry.path.eq_ignore_ascii_case(&want_norm))
+                    .map(|(idx, _)| *idx)
             })
             .or_else(|| unique_basename_index(discovered_files, &want_norm));
         let Some(idx) = matched else {
@@ -576,16 +592,16 @@ fn match_selected_file_indices_with_paths(
     Ok((selected, reported_paths))
 }
 
-fn unique_basename_index(files: &[TorrentFileEntry], needle: &str) -> Option<usize> {
+fn unique_basename_index(files: &[(usize, TorrentFileEntry)], needle: &str) -> Option<usize> {
     let needle_name = Path::new(needle).file_name().and_then(|n| n.to_str())?;
-    let mut matches = files.iter().enumerate().filter(|(_, entry)| {
+    let mut matches = files.iter().filter(|(_, entry)| {
         Path::new(&entry.path)
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case(needle_name))
     });
     let (idx, _) = matches.next()?;
-    matches.next().is_none().then_some(idx)
+    matches.next().is_none().then_some(*idx)
 }
 
 async fn wait_with_progress_and_stall_check(

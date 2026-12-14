@@ -30,9 +30,13 @@ dependencies completely outside MeshLLM core.
     `peer_down` pruning
   - Pools safe direct peer socket addresses (`bt_peer_addr`) into
     `initial_peers` for zero-DHT LAN/cluster rollouts
-  - Opt-in `mesh_seeding = "mesh"` (disabled by default) seeds verified cached
-    files from a private hardlinked view (never writing into the Hugging Face
-    `blobs/` cache) and waits for 100% piece verification before announcing
+  - Opt-in `mesh_seeding = "mesh"` (disabled by default) packs verified cached
+    files into canonical hybrid (v1 + v2, BEP 47 + BEP 52) torrents conforming
+    to the Pirate Face `PACKING_SPEC.md` standard (byte-identical `btih` +
+    `btmh` infohashes, per-component UTF-8 sort order, canonical piece length,
+    BEP 47 piece-boundary padding, and BEP 52 Merkle roots) from a private
+    hardlinked view (never writing into the Hugging Face `blobs/` cache) and
+    waits for 100% piece verification before announcing
 - **Phase 3 — Piece-Selective Byte-Range Reads (`read_range`)**
   - Serves sparse `[offset, offset + length)` reads via `librqbit`'s
     `ManagedTorrent::stream` (`AsyncSeek` + `AsyncRead`) on torrents added

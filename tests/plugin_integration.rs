@@ -1190,3 +1190,137 @@ async fn range_read_across_ten_files_never_deadlocks_and_seeder_lru_evicts() {
     assert_eq!(evicted, vec![h1.infohash_v1]);
     lru_seeder.shutdown().await;
 }
+
+#[tokio::test]
+async fn canonical_hybrid_packing_seeds_downloads_selectively_and_reads_ranges_across_bep47_pads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_ab_bytes = vec![b'x'; 16_385];
+    let file_txt_bytes = b"hello".to_vec();
+    let file_ab_path = tmp.path().join("blob-ab");
+    let file_txt_path = tmp.path().join("blob-txt");
+    std::fs::write(&file_ab_path, &file_ab_bytes).unwrap();
+    std::fs::write(&file_txt_path, &file_txt_bytes).unwrap();
+
+    // Seed the exact PACKING_SPEC.md §6 golden vector files via MeshSeeder (passing
+    // them out of order to prove canonical component-wise sorting in seeding).
+    let seeder = mesh_llm_bittorrent::seeding::MeshSeeder::new();
+    let seed_cfg = BitTorrentPluginConfig {
+        enable_dht: false,
+        disable_trackers: true,
+        pirateface_enabled: false,
+        mesh_seeding: MeshSeedingMode::Mesh,
+        listen_addr: "127.0.0.1".into(),
+        listen_port: 0,
+        allow_loopback_peers: true,
+        ..Default::default()
+    };
+    let hint = seeder
+        .seed_cached_files(
+            &seed_cfg,
+            Some("org/golden"),
+            Some(TEST_COMMIT),
+            &[
+                mesh_llm_bittorrent::seeding::SeedFileInput {
+                    relative_path: "a.txt".into(),
+                    cached_path: file_txt_path,
+                    sha256: Some(sha256_hex(&file_txt_bytes)),
+                },
+                mesh_llm_bittorrent::seeding::SeedFileInput {
+                    relative_path: "a/b".into(),
+                    cached_path: file_ab_path,
+                    sha256: Some(sha256_hex(&file_ab_bytes)),
+                },
+            ],
+        )
+        .await
+        .expect("seed canonical PACKING_SPEC.md multi-file hybrid torrent")
+        .expect("mesh_seeding=mesh returns a GossipTorrentHint");
+
+    // Must match the exact PACKING_SPEC.md §6 golden infohashes!
+    assert_eq!(hint.infohash_v1, "d43217e5af66216a8e48ce8c10d05fd9d2aa1909");
+    assert_eq!(
+        hint.infohash_v2.as_deref(),
+        Some("d32a8c1e6387e894af6f1edea849b007500cd690e549a847f52abc1355b2df98")
+    );
+    assert_eq!(hint.files.len(), 2);
+    assert_eq!(hint.files[0].path, "a/b");
+    assert!(hint.files[0].merkle_root.is_some());
+    assert_eq!(hint.files[1].path, "a.txt");
+    assert!(hint.files[1].merkle_root.is_some());
+
+    let peer_addr: SocketAddr = hint
+        .bt_peer_addr
+        .as_deref()
+        .expect("loopback seeder advertises peer addr")
+        .parse()
+        .unwrap();
+
+    // Download ONLY the second real file (`a.txt`), which sits AFTER `.pad/1-245759`
+    // in `info.files` (index 2 in librqbit, index 1 in real-file list).
+    let dl_staging = tmp.path().join("selective-dl");
+    let candidate = mesh_llm_bittorrent::types::TorrentCandidate {
+        source_index: "gossip".into(),
+        infohash_v1: Some(hint.infohash_v1.clone()),
+        infohash_v2: hint.infohash_v2.clone(),
+        magnet: Some(format!("magnet:?xt=urn:btih:{}", hint.infohash_v1)),
+        torrent_url: None,
+        torrent_bytes: None,
+        revision: Some(TEST_COMMIT.into()),
+        files: hint.files.clone(),
+        trackers: Vec::new(),
+        direct_peers: vec![peer_addr],
+        seeders: Some(1),
+        attested_branches: Vec::new(),
+        trusted_manifest: true,
+    };
+    let mut dl_opts = mesh_llm_bittorrent::types::TorrentDownloadOptions::new(dl_staging);
+    dl_opts.target_files = vec!["a.txt".into()];
+    dl_opts.enable_dht = false;
+    dl_opts.disable_trackers = true;
+    dl_opts.enable_lsd = false;
+    dl_opts.allow_loopback_peers = true;
+    dl_opts.stall_timeout = Duration::from_secs(15);
+    dl_opts.total_timeout = Some(Duration::from_secs(30));
+
+    let downloaded = mesh_llm_bittorrent::engine::download_torrent_files(&candidate, &dl_opts)
+        .await
+        .expect("selective download past BEP 47 padding must succeed");
+    assert_eq!(downloaded.files.len(), 1);
+    assert_eq!(
+        downloaded.files[0].relative_path,
+        std::path::PathBuf::from("a.txt")
+    );
+    assert_eq!(
+        std::fs::read(&downloaded.files[0].staged_path).unwrap(),
+        file_txt_bytes
+    );
+
+    // Range-read BOTH files (crossing the 16 KiB block boundary in `a/b` and
+    // reading `a.txt` after the BEP 47 pad entry).
+    let pool = mesh_llm_bittorrent::range_reader::TorrentRangeReaderPool::new();
+    let mut range_opts =
+        mesh_llm_bittorrent::types::TorrentDownloadOptions::new(tmp.path().join("range-dl"));
+    range_opts.enable_dht = false;
+    range_opts.disable_trackers = true;
+    range_opts.enable_lsd = false;
+    range_opts.allow_loopback_peers = true;
+    range_opts.stall_timeout = Duration::from_secs(15);
+    range_opts.total_timeout = Some(Duration::from_secs(30));
+
+    let (tail_ab, size_ab) = pool
+        .read_range(&candidate, "a/b", 16_380, 5, &range_opts)
+        .await
+        .expect("range read across 16 KiB boundary in hybrid torrent");
+    assert_eq!(size_ab, 16_385);
+    assert_eq!(tail_ab, b"xxxxx");
+
+    let (full_txt, size_txt) = pool
+        .read_range(&candidate, "a.txt", 0, 5, &range_opts)
+        .await
+        .expect("range read of file after BEP 47 pad entry");
+    assert_eq!(size_txt, 5);
+    assert_eq!(full_txt, b"hello");
+
+    pool.shutdown().await;
+    seeder.shutdown().await;
+}

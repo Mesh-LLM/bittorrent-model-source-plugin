@@ -507,6 +507,9 @@ async fn open_range_session(
     let mut file_indices = HashMap::new();
     handle.with_metadata(|meta| {
         for (idx, info) in meta.file_infos.iter().enumerate() {
+            if info.attrs.padding {
+                continue;
+            }
             let rel =
                 crate::reference::normalize_torrent_path(&info.relative_filename.to_string_lossy());
             file_indices.insert(rel, (idx, info.len));

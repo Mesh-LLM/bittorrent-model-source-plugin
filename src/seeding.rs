@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session,
-    SessionOptions,
+    AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
 };
 use tokio::sync::Mutex;
 
 use crate::config::{BitTorrentPluginConfig, MeshSeedingMode};
 use crate::gossip::{GossipTorrentHint, now_unix_ms};
+use crate::packer::{PackFileInput, PackOptions, canonical_root_name, pack_hybrid_torrent};
 use crate::reference::{is_safe_peer_addr, normalize_torrent_path, safe_relative_path};
 use crate::types::TorrentFileEntry;
 
@@ -51,6 +51,7 @@ pub struct SeedFileInput {
 pub struct SeededTorrentInfo {
     pub torrent_id: usize,
     pub infohash_v1: String,
+    pub infohash_v2: String,
     pub repo: Option<String>,
     pub revision: Option<String>,
     pub files: Vec<TorrentFileEntry>,
@@ -156,46 +157,28 @@ impl MeshSeeder {
             ensure_seeding_session(&mut guard, config).await?
         };
 
-        // 2. Build a private per-torrent hardlinked view off the async runtime
-        //    so multi-GB files never block tokio workers or duplicate bytes
-        //    across filesystems (M-2).
+        // 2. Build a private per-torrent hardlinked view and pack a canonical
+        //    PACKING_SPEC.md hybrid (v1 + v2, BEP 47 + BEP 52) torrent off the
+        //    async runtime and outside the seeder lock so concurrent `status`
+        //    calls never stall and multi-GB files never block tokio workers.
         let view_dir = seed_root.join(format!("view-{}", uuid::Uuid::new_v4()));
         let mut view_guard = ViewDirGuard::new(view_dir.clone());
         let view_dir_for_task = view_dir.clone();
         let repo_for_task = repo.map(str::to_string);
         let inputs_for_task = inputs.to_vec();
-        let (torrent_root, output_folder, torrent_name, file_entries, total_bytes) =
+        let (output_folder, packed, file_entries, total_bytes) =
             tokio::task::spawn_blocking(move || {
-                prepare_seeding_view(
+                prepare_and_pack_seeding_view(
                     &view_dir_for_task,
                     repo_for_task.as_deref(),
                     &inputs_for_task,
                 )
             })
             .await
-            .context("join seeding view preparation task")??;
-
-        // 3. Hash & build metainfo OUTSIDE the lock with piece size scaled to
-        //    total model size so even 100 GiB models stay well under the 32 MiB
-        //    metainfo cap.
-        let piece_length = select_piece_length(total_bytes);
-        let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
-        let created = librqbit::create_torrent(
-            &torrent_root,
-            CreateTorrentOptions {
-                name: Some(&torrent_name),
-                piece_length: Some(piece_length),
-                trackers: Vec::new(),
-            },
-            &spawner,
-        )
-        .await
-        .context("create BitTorrent metainfo for mesh seeding")?;
-        let infohash_v1 = hex::encode(created.info_hash().0);
-        let torrent_bytes = created
-            .as_bytes()
-            .context("serialize created torrent")?
-            .to_vec();
+            .context("join seeding view packing task")??;
+        let infohash_v1 = packed.infohash_v1;
+        let infohash_v2 = packed.infohash_v2;
+        let torrent_bytes = packed.torrent_bytes;
 
         // 4. Register in session if not already seeding this exact infohash,
         //    and confirm 100% piece verification (bounded timeout) before advertising!
@@ -247,6 +230,7 @@ impl MeshSeeder {
                 SeededTorrentInfo {
                     torrent_id,
                     infohash_v1: infohash_v1.clone(),
+                    infohash_v2: infohash_v2.clone(),
                     repo: repo.map(str::to_string),
                     revision: revision.map(str::to_string),
                     files: file_entries.clone(),
@@ -270,7 +254,7 @@ impl MeshSeeder {
             repo: repo.map(str::to_string),
             revision: revision.map(str::to_string),
             infohash_v1,
-            infohash_v2: None,
+            infohash_v2: Some(infohash_v2),
             files: file_entries,
             trackers: Vec::new(),
             bt_peer_addr: advertised_addr.map(|a| a.to_string()),
@@ -374,26 +358,21 @@ fn select_advertised_peer_addr(
     None
 }
 
-/// Choose a piece length that keeps metainfo well below 32 MiB even for 100+ GiB models.
+/// Choose the canonical `PACKING_SPEC.md` piece length for `total_bytes`.
 pub fn select_piece_length(total_bytes: u64) -> u32 {
-    const KIB: u32 = 1024;
-    const MIB: u32 = 1024 * 1024;
-    if total_bytes <= 16 * 1024 * 1024 {
-        32 * KIB
-    } else if total_bytes <= 256 * 1024 * 1024 {
-        256 * KIB
-    } else if total_bytes <= 4 * 1024 * 1024 * 1024 {
-        2 * MIB
-    } else {
-        16 * MIB
-    }
+    crate::packer::piece_length(total_bytes)
 }
 
-fn prepare_seeding_view(
+fn prepare_and_pack_seeding_view(
     view_dir: &Path,
     repo: Option<&str>,
     inputs: &[SeedFileInput],
-) -> Result<(PathBuf, PathBuf, String, Vec<TorrentFileEntry>, u64)> {
+) -> Result<(
+    PathBuf,
+    crate::packer::PackedHybridTorrent,
+    Vec<TorrentFileEntry>,
+    u64,
+)> {
     std::fs::create_dir_all(view_dir)?;
     #[cfg(unix)]
     {
@@ -401,49 +380,13 @@ fn prepare_seeding_view(
         let _ = std::fs::set_permissions(view_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let mut entries = Vec::with_capacity(inputs.len());
-    let mut total_bytes = 0u64;
-
-    if inputs.len() == 1 && !inputs[0].relative_path.contains('/') {
-        let input = &inputs[0];
-        let safe_rel = safe_relative_path(&input.relative_path)?;
-        let normalized = normalize_torrent_path(&safe_rel.to_string_lossy());
-        let canonical = input
-            .cached_path
-            .canonicalize()
-            .with_context(|| format!("resolve cached file {}", input.cached_path.display()))?;
-        anyhow::ensure!(
-            canonical.is_file(),
-            "cached file {} is not a regular file",
-            canonical.display()
-        );
-        let size = std::fs::metadata(&canonical)?.len();
-        let target = view_dir.join(&safe_rel);
-        link_or_copy_read_source(&canonical, &target)?;
-        total_bytes = size;
-        entries.push(TorrentFileEntry {
-            path: normalized.clone(),
-            size_bytes: Some(size),
-            sha256: input.sha256.clone(),
-            merkle_root: None,
-        });
-        return Ok((
-            target,
-            view_dir.to_path_buf(),
-            normalized,
-            entries,
-            total_bytes,
-        ));
-    }
-
-    let root_name = repo
-        .and_then(|r| r.rsplit('/').next())
-        .and_then(|seg| safe_relative_path(seg).ok())
-        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-        .filter(|s| !s.is_empty() && !s.contains(':'))
-        .unwrap_or_else(|| "model".to_string());
+    let root_name = canonical_root_name(repo);
     let content_dir = view_dir.join(&root_name);
     std::fs::create_dir_all(&content_dir)?;
+
+    let mut expected_sha_by_path: BTreeMap<String, String> = BTreeMap::new();
+    let mut pack_inputs = Vec::with_capacity(inputs.len());
+    let mut total_bytes = 0u64;
 
     for input in inputs {
         let safe_rel = safe_relative_path(&input.relative_path)?;
@@ -462,21 +405,35 @@ fn prepare_seeding_view(
         }
         link_or_copy_read_source(&canonical, &target)?;
         total_bytes = total_bytes.saturating_add(size);
+        if let Some(sha) = input.sha256.as_ref() {
+            expected_sha_by_path.insert(normalized.clone(), sha.clone());
+        }
+        pack_inputs.push(PackFileInput::from_relative_path(&normalized, target)?);
+    }
+
+    let packed = pack_hybrid_torrent(&root_name, pack_inputs, &PackOptions::default())
+        .context("pack canonical hybrid BitTorrent metainfo for mesh seeding")?;
+
+    let mut entries = Vec::with_capacity(packed.files.len());
+    for summary in &packed.files {
+        if let Some(expected) = expected_sha_by_path.get(&summary.path)
+            && !expected.eq_ignore_ascii_case(&summary.sha256)
+        {
+            bail!(
+                "seeded file '{}' SHA-256 mismatch (expected {expected}, got {})",
+                summary.path,
+                summary.sha256
+            );
+        }
         entries.push(TorrentFileEntry {
-            path: normalized,
-            size_bytes: Some(size),
-            sha256: input.sha256.clone(),
-            merkle_root: None,
+            path: summary.path.clone(),
+            size_bytes: Some(summary.size_bytes),
+            sha256: Some(summary.sha256.clone()),
+            merkle_root: summary.merkle_root.clone(),
         });
     }
 
-    Ok((
-        content_dir.clone(),
-        content_dir,
-        root_name,
-        entries,
-        total_bytes,
-    ))
+    Ok((content_dir, packed, entries, total_bytes))
 }
 
 fn link_or_copy_read_source(src: &Path, dst: &Path) -> Result<()> {

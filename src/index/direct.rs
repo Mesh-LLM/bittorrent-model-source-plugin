@@ -54,8 +54,16 @@ pub fn candidate_from_torrent_bytes(
         .data
         .validate()
         .context("validate torrent info")?;
+    let max_raw_entries = MAX_TORRENT_FILES.saturating_mul(2).saturating_add(1);
     let mut files = Vec::new();
-    for detail in validated.iter_file_details() {
+    for (idx, detail) in validated.iter_file_details().enumerate() {
+        anyhow::ensure!(
+            idx < max_raw_entries,
+            "torrent exceeds maximum allowed metainfo file entries ({max_raw_entries})"
+        );
+        if detail.attrs().padding {
+            continue;
+        }
         anyhow::ensure!(
             files.len() < MAX_TORRENT_FILES,
             "torrent exceeds maximum allowed file count ({MAX_TORRENT_FILES})"

@@ -17,6 +17,7 @@ pub mod engine;
 pub mod gossip;
 pub mod handler;
 pub mod index;
+pub mod packer;
 pub mod plugin;
 pub mod range_reader;
 pub mod reference;
