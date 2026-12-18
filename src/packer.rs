@@ -1,5 +1,5 @@
 //! Canonical hybrid (BitTorrent v1 + v2, BEP 47 + BEP 52) torrent packer
-//! conforming to the Pirate Face Packing Standard (`PACKING_SPEC.md`).
+//! conforming to the Model Packing Standard v1.1 (`PACKING_SPEC.md`).
 //!
 //! Producing a byte-identical `info` dictionary from the same folder and file
 //! set ensures independent tools and MeshLLM nodes compute the exact same v1
@@ -152,21 +152,19 @@ pub fn piece_length(total_size: u64) -> u32 {
 }
 
 /// Pack a list of files into a canonical hybrid (v1 + v2) torrent conforming to
-/// `PACKING_SPEC.md`.
+/// Model Packing Standard v1.1 (`PACKING_SPEC.md`).
 ///
-/// `name` is the root folder or repository basename (e.g. `model` for
-/// `author/model`, never `author--model`). Always produces a multi-file hybrid
-/// torrent (`meta version: 2`, `files` + `file tree`), even for a single file.
+/// `name` is the canonical root name: `<org>--<repo>@<commit_12>` (or
+/// `<repo>@<commit_12>` without namespace) for `repo@revision` packs, or the
+/// folder basename for local packs without a commit. Always produces a
+/// multi-file hybrid torrent (`meta version: 2`, `files` + `file tree`), even
+/// for a single file.
 pub fn pack_hybrid_torrent(
     name: &str,
     inputs: Vec<PackFileInput>,
     options: &PackOptions,
 ) -> Result<PackedHybridTorrent> {
-    anyhow::ensure!(!name.is_empty(), "torrent root name must not be empty");
-    anyhow::ensure!(
-        !name.contains('/') && !name.contains('\\') && !name.contains('\0'),
-        "torrent root name '{name}' must be a single path segment"
-    );
+    validate_root_name(name)?;
     anyhow::ensure!(
         !inputs.is_empty(),
         "cannot pack a hybrid torrent with zero files"
@@ -228,27 +226,105 @@ pub fn pack_hybrid_torrent(
     })
 }
 
-/// Derive the canonical root `name` (`PACKING_SPEC.md` §2) from an optional
-/// `author/model` repo id: uses the repo basename (`model`), falling back to
-/// `"model"` if absent or unsafe.
-pub fn canonical_root_name(repo: Option<&str>) -> String {
-    repo.and_then(|r| r.rsplit('/').next())
+/// Validate an `info.name` root segment according to Model Packing Standard
+/// v1.1 §2: non-empty, single path component (no `/`, `\`, or `\0`), and no
+/// leading or trailing dot or whitespace. Never silently mutates characters
+/// because any change alters both infohashes.
+pub fn validate_root_name(name: &str) -> Result<()> {
+    anyhow::ensure!(!name.is_empty(), "torrent root name must not be empty");
+    anyhow::ensure!(
+        !name.contains('/') && !name.contains('\\') && !name.contains('\0'),
+        "torrent root name '{name}' must be a single path segment"
+    );
+    anyhow::ensure!(
+        !name.starts_with('.')
+            && !name.ends_with('.')
+            && !name.starts_with(char::is_whitespace)
+            && !name.ends_with(char::is_whitespace),
+        "torrent root name '{name}' must not have leading or trailing dots or whitespace"
+    );
+    Ok(())
+}
+
+/// Derive the Model Packing Standard v1.1 `info.name` (`PACKING_SPEC.md` §2)
+/// from an optional `org/repo` (or `repo`) identifier and optional 40-char
+/// lowercase/uppercase hex commit revision:
+///
+/// - `unsloth/Qwen4-35B-A3B-GGUF` + `3260a77d6f04ad2a5b227b1915b6a1d148140fad`
+///   -> `unsloth--Qwen4-35B-A3B-GGUF@3260a77d6f04`
+/// - `model` + `3ef64303abd0e81681d257437fc35d1ab0d49519`
+///   -> `model@3ef64303abd0`
+/// - Without a valid 40-hex commit revision (purely local folder pack): keeps
+///   the repo/folder basename (`Qwen4-35B-A3B-GGUF`), falling back to `"model"`
+///   if absent or unsafe.
+pub fn packing_name(repo: Option<&str>, revision: Option<&str>) -> String {
+    let commit_12 = revision
+        .and_then(|rev| crate::reference::validate_commit_sha(rev).ok())
+        .map(|sha| sha[..12].to_string());
+
+    if let (Some(raw_repo), Some(commit_12)) = (repo, commit_12) {
+        let trimmed = raw_repo.trim().trim_matches('/');
+        let candidate = match trimmed.split_once('/') {
+            Some((org, model))
+                if validate_root_name(org).is_ok()
+                    && validate_root_name(model).is_ok()
+                    && !org.contains(':')
+                    && !model.contains(':') =>
+            {
+                format!("{org}--{model}@{commit_12}")
+            }
+            None if validate_root_name(trimmed).is_ok() && !trimmed.contains(':') => {
+                format!("{trimmed}@{commit_12}")
+            }
+            _ => String::new(),
+        };
+        if !candidate.is_empty() && validate_root_name(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+
+    // Local folder fallback (no 40-hex commit): basename only, never `org--repo`.
+    repo.and_then(|r| r.trim().trim_end_matches('/').rsplit('/').next())
         .map(str::trim)
-        .filter(|seg| {
-            !seg.is_empty()
-                && *seg != "."
-                && *seg != ".."
-                && !seg.contains('/')
-                && !seg.contains('\\')
-                && !seg.contains('\0')
-                && !seg.contains(':')
-        })
+        .filter(|seg| !seg.contains(':') && validate_root_name(seg).is_ok())
         .map(str::to_string)
         .unwrap_or_else(|| "model".to_string())
 }
 
-/// Walk a folder on disk (following symlinks, excluding top-level `.pad`) and
-/// return inputs ready for [`pack_hybrid_torrent`] (`PACKING_SPEC.md` §3).
+/// Whether a relative POSIX path should be skipped when packing a folder
+/// according to the Model Packing Standard skip rule:
+/// `(^|/)(\.|__pycache__/|id_rsa)|\.(pem|key|incomplete|lock|part)$`
+/// (also covering top-level `.pad` and dotfiles).
+pub fn should_skip_packed_path(parts: &[String], is_dir: bool) -> bool {
+    if parts.is_empty() {
+        return true;
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if part.starts_with('.') {
+            return true;
+        }
+        if part.starts_with("id_rsa") {
+            return true;
+        }
+        let component_is_dir = is_dir || idx + 1 < parts.len();
+        if component_is_dir && part == "__pycache__" {
+            return true;
+        }
+    }
+    if !is_dir
+        && let Some(last) = parts.last()
+        && [".pem", ".key", ".incomplete", ".lock", ".part"]
+            .iter()
+            .any(|suffix| last.ends_with(suffix))
+    {
+        return true;
+    }
+    false
+}
+
+/// Walk a folder on disk (following symlinks, applying Model Packing Standard
+/// skip rules for dotfiles/`.pad`/`__pycache__`/`id_rsa`/key/partial suffixes)
+/// and return inputs ready for [`pack_hybrid_torrent`] (`PACKING_SPEC.md` §3).
 pub fn collect_folder_inputs(root: &Path) -> Result<Vec<PackFileInput>> {
     let mut out = Vec::new();
     collect_folder_recursive(root, root, &mut out)?;
@@ -277,14 +353,22 @@ fn collect_folder_recursive(
                     .context("non-UTF-8 path component")
             })
             .collect::<Result<_>>()?;
-        if parts.first().map(String::as_str) == Some(".pad") {
+        // Skip dotfiles/directories (including `.pad` and `.git`) before
+        // dereferencing symlinks so broken dotfiles never fail a folder pack.
+        if parts.iter().any(|p| p.starts_with('.')) {
             continue;
         }
         // Dereference symlinks (`std::fs::metadata` follows symlinks).
         let meta = std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
         if meta.is_dir() {
+            if should_skip_packed_path(&parts, true) {
+                continue;
+            }
             collect_folder_recursive(root, &path, out)?;
         } else if meta.is_file() {
+            if should_skip_packed_path(&parts, false) {
+                continue;
+            }
             validate_parts(&parts)?;
             out.push(PackFileInput::Disk { parts, path });
         }
@@ -788,12 +872,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn golden_vector_matches_packing_spec_byte_for_byte() {
-        // Exact offline test vector from PACKING_SPEC.md §6:
+    fn golden_vector_matches_packing_spec_v1_1_byte_for_byte() {
+        // Exact offline test vector from Model Packing Standard v1.1 (`PACKING_SPEC.md` §6):
         // Intentionally pass in reverse order to verify per-component sorting
         // (`["a", "b"]` MUST sort before `["a.txt"]`).
+        let name = packing_name(
+            Some("unsloth/Qwen4-35B-A3B-GGUF"),
+            Some("3ef64303abd0e81681d257437fc35d1ab0d49519"),
+        );
+        assert_eq!(name, "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0");
+
         let packed = pack_hybrid_torrent(
-            "golden",
+            &name,
             vec![
                 PackFileInput::from_bytes("a.txt", b"hello".to_vec()).unwrap(),
                 PackFileInput::from_bytes("a/b", vec![b'x'; 16_385]).unwrap(),
@@ -803,14 +893,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(packed.piece_length, 256 * 1024);
-        assert_eq!(packed.info_bytes.len(), 442);
+        assert_eq!(packed.info_bytes.len(), 477);
         assert_eq!(
             packed.infohash_v1,
-            "d43217e5af66216a8e48ce8c10d05fd9d2aa1909"
+            "74315edc8eadb7c1473b4d10134190175f932a36"
         );
         assert_eq!(
             packed.infohash_v2,
-            "d32a8c1e6387e894af6f1edea849b007500cd690e549a847f52abc1355b2df98"
+            "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815"
         );
         assert_eq!(packed.files[0].path, "a/b");
         assert_eq!(packed.files[1].path, "a.txt");
@@ -829,6 +919,26 @@ mod tests {
             .collect();
         assert_eq!(real_files.len(), 2);
         assert_eq!(pad_files.len(), 2);
+
+        // Local-folder (no commit) vector still produces the exact v1.0 infohash.
+        let local = pack_hybrid_torrent(
+            "golden",
+            vec![
+                PackFileInput::from_bytes("a.txt", b"hello".to_vec()).unwrap(),
+                PackFileInput::from_bytes("a/b", vec![b'x'; 16_385]).unwrap(),
+            ],
+            &PackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(local.info_bytes.len(), 442);
+        assert_eq!(
+            local.infohash_v1,
+            "d43217e5af66216a8e48ce8c10d05fd9d2aa1909"
+        );
+        assert_eq!(
+            local.infohash_v2,
+            "d32a8c1e6387e894af6f1edea849b007500cd690e549a847f52abc1355b2df98"
+        );
     }
 
     #[test]
@@ -954,13 +1064,62 @@ mod tests {
     }
 
     #[test]
-    fn canonical_root_name_uses_repo_basename() {
+    fn packing_name_follows_v1_1_repo_at_commit_and_local_fallback() {
+        let rev = "3260a77d6f04ad2a5b227b1915b6a1d148140fad";
         assert_eq!(
-            canonical_root_name(Some("unsloth/Qwen3-32B-GGUF")),
+            packing_name(Some("unsloth/Qwen4-35B-A3B-GGUF"), Some(rev)),
+            "unsloth--Qwen4-35B-A3B-GGUF@3260a77d6f04"
+        );
+        assert_eq!(packing_name(Some("model"), Some(rev)), "model@3260a77d6f04");
+        // Without a 40-hex commit, fall back to basename (never `author--model`).
+        assert_eq!(
+            packing_name(Some("unsloth/Qwen3-32B-GGUF"), None),
             "Qwen3-32B-GGUF"
         );
-        assert_eq!(canonical_root_name(Some("plain-repo")), "plain-repo");
-        assert_eq!(canonical_root_name(None), "model");
-        assert_eq!(canonical_root_name(Some("org/..")), "model");
+        assert_eq!(
+            packing_name(Some("unsloth/Qwen3-32B-GGUF"), Some("main")),
+            "Qwen3-32B-GGUF"
+        );
+        assert_eq!(packing_name(Some("plain-repo"), None), "plain-repo");
+        assert_eq!(packing_name(None, Some(rev)), "model");
+        assert_eq!(packing_name(Some("org/.."), Some(rev)), "model");
+
+        // Leading/trailing dot or space are rejected verbatim.
+        assert!(validate_root_name(".hidden").is_err());
+        assert!(validate_root_name("trailing.").is_err());
+        assert!(validate_root_name(" padded").is_err());
+        assert!(validate_root_name("padded ").is_err());
+    }
+
+    #[test]
+    fn collect_folder_inputs_applies_packing_spec_skip_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".pad")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("pkg/__pycache__")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+
+        std::fs::write(root.join("model.gguf"), b"weights").unwrap();
+        std::fs::write(root.join("sub/config.json"), b"{}").unwrap();
+        std::fs::write(root.join(".pad/1-123"), b"pad").unwrap();
+        std::fs::write(root.join(".git/HEAD"), b"ref").unwrap();
+        std::fs::write(root.join(".DS_Store"), b"mac").unwrap();
+        std::fs::write(root.join("pkg/__pycache__/mod.pyc"), b"pyc").unwrap();
+        std::fs::write(root.join("id_rsa"), b"secret").unwrap();
+        std::fs::write(root.join("sub/id_rsa.pub"), b"pub").unwrap();
+        std::fs::write(root.join("cert.pem"), b"pem").unwrap();
+        std::fs::write(root.join("tls.key"), b"key").unwrap();
+        std::fs::write(root.join("weights.gguf.incomplete"), b"inc").unwrap();
+        std::fs::write(root.join("weights.lock"), b"lock").unwrap();
+        std::fs::write(root.join("weights.part"), b"part").unwrap();
+
+        let mut paths: Vec<String> = collect_folder_inputs(root)
+            .unwrap()
+            .into_iter()
+            .map(|input| input.parts().join("/"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["model.gguf", "sub/config.json"]);
     }
 }

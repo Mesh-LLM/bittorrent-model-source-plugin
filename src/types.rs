@@ -62,6 +62,9 @@ pub struct TorrentCandidate {
     pub direct_peers: Vec<SocketAddr>,
     /// Reported seeder count, when known.
     pub seeders: Option<u32>,
+    /// Packing standard version reported by the index (e.g. `"v1.0"` or `"v1.1"`).
+    #[serde(default)]
+    pub packing_spec: Option<String>,
     /// Branches explicitly attested by an authoritative index as containing `revision`.
     #[serde(default)]
     pub attested_branches: Vec<String>,

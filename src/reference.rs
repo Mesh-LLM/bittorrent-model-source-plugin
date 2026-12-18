@@ -88,6 +88,7 @@ impl TorrentRef {
             trackers: self.trackers,
             direct_peers: Vec::new(),
             seeders: None,
+            packing_spec: None,
             attested_branches: Vec::new(),
             trusted_manifest: false,
         }

@@ -437,6 +437,7 @@ impl GossipStore {
                         trackers,
                         direct_peers: Vec::new(),
                         seeders: Some(0),
+                        packing_spec: None,
                         attested_branches: Vec::new(),
                         trusted_manifest: trust_mesh_gossip && all_have_sha,
                     }

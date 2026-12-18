@@ -18,7 +18,9 @@ dependencies completely outside MeshLLM core.
   - Pluggable `TorrentIndex` chain (queried concurrently; ordered by priority):
     - `json_index` — open static-hostable JSON schema for any competitor or
       self-hosted mirror (`GET {base_url}/v1/repos/{owner}/{repo}.json`)
-    - `pirateface` — optional opt-in adapter for `pirateface.co`
+    - `pirateface` — optional opt-in adapter for `pirateface.co` (including
+      `api.pirateface.co`, `servedSpec`/`seedersBySpec`, and `v11Infohash`
+      v1.0 -> v1.1 dual-swarm twin discovery)
     - `gossip` — mesh-native peer-advertised swarm hints
   - Direct `.torrent` HTTP fetch (same-origin checked, redirects disabled,
     32 MiB cap) to avoid slow BEP-9 magnet metadata stalls, configurable stall
@@ -32,11 +34,12 @@ dependencies completely outside MeshLLM core.
     `initial_peers` for zero-DHT LAN/cluster rollouts
   - Opt-in `mesh_seeding = "mesh"` (disabled by default) packs verified cached
     files into canonical hybrid (v1 + v2, BEP 47 + BEP 52) torrents conforming
-    to the Pirate Face `PACKING_SPEC.md` standard (byte-identical `btih` +
+    to the **Model Packing Standard v1.1** (`PACKING_SPEC.md`: `<org>--<repo>@<commit_12>`
+    root naming with local-folder basename fallback, byte-identical `btih` +
     `btmh` infohashes, per-component UTF-8 sort order, canonical piece length,
-    BEP 47 piece-boundary padding, and BEP 52 Merkle roots) from a private
-    hardlinked view (never writing into the Hugging Face `blobs/` cache) and
-    waits for 100% piece verification before announcing
+    BEP 47 piece-boundary padding, standard skip filters, and BEP 52 Merkle
+    roots) from a private hardlinked view (never writing into the Hugging Face
+    `blobs/` cache) and waits for 100% piece verification before announcing
 - **Phase 3 — Piece-Selective Byte-Range Reads (`read_range`)**
   - Serves sparse `[offset, offset + length)` reads via `librqbit`'s
     `ManagedTorrent::stream` (`AsyncSeek` + `AsyncRead`) on torrents added

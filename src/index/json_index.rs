@@ -269,6 +269,7 @@ impl GenericJsonTorrentIndex {
             trackers,
             direct_peers,
             seeders: entry.seeders,
+            packing_spec: None,
             attested_branches,
             trusted_manifest,
         })

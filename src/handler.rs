@@ -260,6 +260,9 @@ async fn handle_availability(
     if let Some(v2) = best.infohash_v2.as_deref() {
         metadata.insert("infohash_v2".into(), serde_json::json!(v2));
     }
+    if let Some(spec) = best.packing_spec.as_deref() {
+        metadata.insert("packing_spec".into(), serde_json::json!(spec));
+    }
 
     let summary = match best.seeders {
         Some(seeders) => Some(format!(

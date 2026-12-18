@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 
 use crate::config::{BitTorrentPluginConfig, MeshSeedingMode};
 use crate::gossip::{GossipTorrentHint, now_unix_ms};
-use crate::packer::{PackFileInput, PackOptions, canonical_root_name, pack_hybrid_torrent};
+use crate::packer::{PackFileInput, PackOptions, pack_hybrid_torrent, packing_name};
 use crate::reference::{is_safe_peer_addr, normalize_torrent_path, safe_relative_path};
 use crate::types::TorrentFileEntry;
 
@@ -165,12 +165,14 @@ impl MeshSeeder {
         let mut view_guard = ViewDirGuard::new(view_dir.clone());
         let view_dir_for_task = view_dir.clone();
         let repo_for_task = repo.map(str::to_string);
+        let revision_for_task = revision.map(str::to_string);
         let inputs_for_task = inputs.to_vec();
         let (output_folder, packed, file_entries, total_bytes) =
             tokio::task::spawn_blocking(move || {
                 prepare_and_pack_seeding_view(
                     &view_dir_for_task,
                     repo_for_task.as_deref(),
+                    revision_for_task.as_deref(),
                     &inputs_for_task,
                 )
             })
@@ -366,6 +368,7 @@ pub fn select_piece_length(total_bytes: u64) -> u32 {
 fn prepare_and_pack_seeding_view(
     view_dir: &Path,
     repo: Option<&str>,
+    revision: Option<&str>,
     inputs: &[SeedFileInput],
 ) -> Result<(
     PathBuf,
@@ -380,7 +383,7 @@ fn prepare_and_pack_seeding_view(
         let _ = std::fs::set_permissions(view_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let root_name = canonical_root_name(repo);
+    let root_name = packing_name(repo, revision);
     let content_dir = view_dir.join(&root_name);
     std::fs::create_dir_all(&content_dir)?;
 

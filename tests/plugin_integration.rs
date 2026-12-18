@@ -589,6 +589,7 @@ async fn assert_phase3_range_reads(
         trackers: Vec::new(),
         direct_peers: vec![seeder.addr],
         seeders: Some(1),
+        packing_spec: None,
         attested_branches: Vec::new(),
         trusted_manifest: true,
     };
@@ -1116,6 +1117,7 @@ async fn range_read_across_ten_files_never_deadlocks_and_seeder_lru_evicts() {
         trackers: Vec::new(),
         direct_peers: vec![seeder.addr],
         seeders: Some(1),
+        packing_spec: None,
         attested_branches: Vec::new(),
         trusted_manifest: true,
     };
@@ -1214,11 +1216,12 @@ async fn canonical_hybrid_packing_seeds_downloads_selectively_and_reads_ranges_a
         allow_loopback_peers: true,
         ..Default::default()
     };
+    let v11_commit = "3ef64303abd0e81681d257437fc35d1ab0d49519";
     let hint = seeder
         .seed_cached_files(
             &seed_cfg,
-            Some("org/golden"),
-            Some(TEST_COMMIT),
+            Some("unsloth/Qwen4-35B-A3B-GGUF"),
+            Some(v11_commit),
             &[
                 mesh_llm_bittorrent::seeding::SeedFileInput {
                     relative_path: "a.txt".into(),
@@ -1233,14 +1236,14 @@ async fn canonical_hybrid_packing_seeds_downloads_selectively_and_reads_ranges_a
             ],
         )
         .await
-        .expect("seed canonical PACKING_SPEC.md multi-file hybrid torrent")
+        .expect("seed canonical Model Packing Standard v1.1 multi-file hybrid torrent")
         .expect("mesh_seeding=mesh returns a GossipTorrentHint");
 
-    // Must match the exact PACKING_SPEC.md §6 golden infohashes!
-    assert_eq!(hint.infohash_v1, "d43217e5af66216a8e48ce8c10d05fd9d2aa1909");
+    // Must match the exact Model Packing Standard v1.1 (`PACKING_SPEC.md` §6) golden infohashes!
+    assert_eq!(hint.infohash_v1, "74315edc8eadb7c1473b4d10134190175f932a36");
     assert_eq!(
         hint.infohash_v2.as_deref(),
-        Some("d32a8c1e6387e894af6f1edea849b007500cd690e549a847f52abc1355b2df98")
+        Some("d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815")
     );
     assert_eq!(hint.files.len(), 2);
     assert_eq!(hint.files[0].path, "a/b");
@@ -1270,6 +1273,7 @@ async fn canonical_hybrid_packing_seeds_downloads_selectively_and_reads_ranges_a
         trackers: Vec::new(),
         direct_peers: vec![peer_addr],
         seeders: Some(1),
+        packing_spec: None,
         attested_branches: Vec::new(),
         trusted_manifest: true,
     };
